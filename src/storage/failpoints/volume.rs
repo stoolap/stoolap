@@ -213,6 +213,7 @@ thread_local! {
     static TRUNCATE_COLD_CLEARED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static DESTRUCTION_WAIT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static HOT_COLD_READS_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static BEFORE_COLD_VIEW_HOOK: HookSlot = RefCell::new(None);
     static COLD_VIEW_BEGUN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COLD_VIEW_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static UNSEALED_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -400,6 +401,16 @@ pub(crate) fn hot_and_cold_reads_split() {
     }
 }
 
+/// Run once on this thread when its next aggregate over the volumes is about
+/// to ask for the lock on their tombstones
+pub fn before_cold_view(hook: impl FnOnce() + 'static) {
+    BEFORE_COLD_VIEW_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn cold_view_asked() {
+    run_hook(&BEFORE_COLD_VIEW_HOOK);
+}
+
 /// Run once on this thread when its next aggregate over the volumes has
 /// taken their tombstones, before their list
 pub fn after_cold_view_begun(hook: impl FnOnce() + 'static) {
@@ -479,6 +490,29 @@ pub fn during_segments_clearing(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn segments_clearing() {
     let hook = SEGMENTS_CLEARING_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Tables of tombstones built anew since the process began: as one grew, as
+/// entries left one a reader held, as one entry in such a table took a new
+/// sequence
+pub static TOMBSTONE_REBUILDS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+thread_local! {
+    static TOMBSTONES_GROWN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next commit put a larger table of
+/// tombstones in place and not yet added its own, the lock on them held
+pub fn after_tombstones_grown(hook: impl FnOnce() + 'static) {
+    TOMBSTONES_GROWN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn tombstones_grown() {
+    let hook = TOMBSTONES_GROWN_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -914,6 +948,23 @@ pub(crate) fn seal_indexes_cleaned() {
 }
 
 thread_local! {
+    static SEAL_TOMBSTONES_CLEARED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next seal, under the table's fence, has
+/// cleared the tombstones of the rows it sealed
+pub fn in_seal_after_tombstones_cleared(hook: impl FnOnce() + 'static) {
+    SEAL_TOMBSTONES_CLEARED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn seal_tombstones_cleared() {
+    let hook = SEAL_TOMBSTONES_CLEARED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
     static JOIN_PROBE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
@@ -1021,6 +1072,34 @@ pub fn after_segment_row_hot_checked(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn segment_row_hot_checked() {
     run_hook(&SEGMENT_ROW_HOT_CHECKED_HOOK);
+}
+
+thread_local! {
+    static MANY_VOLUMES_ROOM_MADE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next fetch of sealed rows by id has made
+/// room to list many volumes and has not yet taken the manifest lock again
+pub fn after_many_volumes_room_made(hook: impl FnOnce() + 'static) {
+    MANY_VOLUMES_ROOM_MADE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn many_volumes_room_made() {
+    run_hook(&MANY_VOLUMES_ROOM_MADE_HOOK);
+}
+
+thread_local! {
+    static ROW_ORDER_ASKED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when a volume next finds out whether its ids
+/// ascend, before it reads or sorts anything for it
+pub fn when_row_order_is_asked(hook: impl FnOnce() + 'static) {
+    ROW_ORDER_ASKED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn row_order_asked() {
+    run_hook(&ROW_ORDER_ASKED_HOOK);
 }
 
 thread_local! {
@@ -1143,6 +1222,7 @@ thread_local! {
     static ROW_ID_ORDER_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_COLD_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_SIDE_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HIDDEN_ROW_MARKINGS:std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_INDEX_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_INDEX_VOLUMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1725,6 +1805,16 @@ pub(crate) fn top_k_cold_row_built() {
     TOP_K_COLD_ROWS.with(|n| n.set(n.get() + 1));
 }
 
+/// How many times this thread marked the rows a read passes over in bits, so
+/// far
+pub fn hidden_row_markings() -> usize {
+    HIDDEN_ROW_MARKINGS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn hidden_rows_marked() {
+    HIDDEN_ROW_MARKINGS.with(|n| n.set(n.get() + 1));
+}
+
 /// Position ranges this thread's top-k reads took from side files, so far
 pub fn top_k_side_rounds() -> usize {
     TOP_K_SIDE_ROUNDS.with(std::cell::Cell::get)
@@ -1958,6 +2048,7 @@ pub(super) fn reset() {
     hold_volume_clock(None);
     DESTRUCTION_WAIT_HOOK.with(|slot| *slot.borrow_mut() = None);
     HOT_COLD_READS_HOOK.with(|slot| *slot.borrow_mut() = None);
+    BEFORE_COLD_VIEW_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_VIEW_BEGUN_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_VIEW_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     UNSEALED_READ_HOOK.with(|slot| *slot.borrow_mut() = None);

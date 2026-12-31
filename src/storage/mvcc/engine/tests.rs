@@ -273,7 +273,7 @@ fn a_clustered_seal_classifies_its_rows_in_id_order() {
 
 #[test]
 fn a_compaction_applies_a_tombstone_only_below_the_maintenance_limit() {
-    let tombstones: KeyMap<i64, u64> = [(1, 9), (2, 10), (3, 11)].into_iter().collect();
+    let tombstones = [(1, 9), (2, 10), (3, 11)].into_iter().collect();
     assert_eq!(applied_commit_seq(&tombstones, 1, 10), Some(9));
     assert_eq!(applied_commit_seq(&tombstones, 2, 10), None, "at the limit");
     assert_eq!(applied_commit_seq(&tombstones, 3, 10), None);

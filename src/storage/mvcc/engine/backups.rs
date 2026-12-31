@@ -798,10 +798,13 @@ impl MVCCEngine {
         // A new commit starting after our tombstone read but before our cutoff
         // read can only ADD to the cutoff (making it higher), never subtract.
         // Its tombstones won't be in our frozen set (captured before it started).
-        let frozen_tombstones: ahash::AHashMap<String, Arc<KeyMap<i64, u64>>> = {
+        let frozen_tombstones: ahash::AHashMap<
+            String,
+            crate::storage::volume::manifest::TombstoneSet,
+        > = {
             let mgrs = self.segment_managers.read();
             mgrs.iter()
-                .map(|(name, mgr)| (name.clone(), mgr.tombstone_set_arc()))
+                .map(|(name, mgr)| (name.clone(), mgr.tombstone_set()))
                 .collect()
         };
 

@@ -643,34 +643,18 @@ impl MVCCEngine {
                 #[cfg(feature = "test-failpoints")]
                 crate::storage::failpoints::volume::seal_indexes_cleaned();
 
-                // Clear tombstones for sealed row_ids INSIDE the fence.
-                {
-                    let skip_set: KeySet<i64> = outcome
-                        .dead
-                        .iter()
-                        .chain(&outcome.deferred)
-                        .copied()
-                        .collect();
-                    // The map is let go before the removal, so this reference
-                    // alone never makes it copy the map
-                    let sealed_ids = {
-                        let ts = mgr.tombstone_set_arc();
-                        let mut sealed_ids: KeySet<i64> = KeySet::default();
-                        if !ts.is_empty() {
-                            for (vol, _, _) in &sealed_volumes {
-                                for rid in vol.meta.row_ids.iter() {
-                                    if ts.contains_key(&rid) && !skip_set.contains(&rid) {
-                                        sealed_ids.insert(rid);
-                                    }
-                                }
-                            }
-                        }
-                        sealed_ids
-                    };
-                    if !sealed_ids.is_empty() {
-                        mgr.remove_tombstones_for_rows(&sealed_ids);
-                    }
+                // Clear the tombstones of the moved rows INSIDE the fence. The
+                // set is let go before the removal, so this reference alone
+                // never makes it build a new table
+                let mut moved = outcome.moved;
+                let ts = mgr.tombstone_set();
+                if !ts.is_empty() {
+                    moved.retain(|id| ts.contains_key(id));
+                    drop(ts);
+                    mgr.remove_tombstones_for_rows(&moved);
                 }
+                #[cfg(feature = "test-failpoints")]
+                crate::storage::failpoints::volume::seal_tombstones_cleared();
 
                 // _seal_guard dropped here — DML unblocked
                 published

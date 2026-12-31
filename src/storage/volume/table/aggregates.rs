@@ -71,12 +71,13 @@ impl SegmentedTable {
             let side = self
                 .order_side_def(col_idx)
                 .filter(|def| def.kind == KeyKind::OrderedI64);
+            let hidden = Self::hidden_in(tombstones, hot_skip, volumes.iter().map(|(_, cs)| cs));
             for (_, cs) in volumes.iter() {
                 self.volume_distinct(
                     cs,
                     side.as_ref(),
                     (col_idx, data_type, &default, with_null),
-                    (&tombstones, &hot_skip, &cut),
+                    (&hidden, &cut),
                     &mut distinct,
                     deadline,
                 )?;
@@ -94,13 +95,13 @@ impl SegmentedTable {
         cs: &super::manifest::ColdSegment,
         side: Option<&SideIndexDef>,
         (col_idx, data_type, default, with_null): (usize, DataType, &Value, bool),
-        (tombstones, hot_skip, cut): (&KeyMap<i64, u64>, &KeySet<i64>, &CommitCut),
+        (hidden, cut): (&HiddenRows, &CommitCut),
         distinct: &mut ValueSet,
         deadline: Deadline,
     ) -> Result<()> {
         let vol = &cs.volume;
         let rows = vol.meta.row_count;
-        let shown = self.shown_rows(cs, tombstones, hot_skip, cut, deadline)?;
+        let shown = self.shown_rows(cs, hidden, cut, deadline)?;
         let positions = ShownPositions {
             bits: shown.as_deref(),
             rows,

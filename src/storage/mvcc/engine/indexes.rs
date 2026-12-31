@@ -115,7 +115,7 @@ pub(super) fn populate_hnsw_from_volumes(
         return Ok(());
     }
 
-    let tombstones = mgr.tombstone_set_arc();
+    let tombstones = mgr.tombstone_set();
     // Use newest-first ordering so overlapping row_ids resolve to newest version
     let volumes = mgr.get_volumes_newest_first()?;
 

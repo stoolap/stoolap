@@ -16,51 +16,6 @@ use crate::storage::mvcc::next_write_order;
 
 use super::*;
 
-/// Removes the tombstones `doomed` accepts. The candidates are walked when
-/// they have fewer buckets than the map, else the map is. A shared map is
-/// first searched and copied only when something goes; a map held alone is
-/// walked once. Returns whether anything went.
-fn remove_tombstones_where<I: Iterator<Item = i64>>(
-    ts: &mut Arc<KeyMap<i64, u64>>,
-    candidates_capacity: usize,
-    candidates: impl Fn() -> I,
-    doomed: impl Fn(i64, u64) -> bool,
-) -> bool {
-    let hit = |map: &KeyMap<i64, u64>, rid: i64| {
-        count_cleanup_visit();
-        map.get(&rid).is_some_and(|&seq| doomed(rid, seq))
-    };
-    let walk_candidates = candidates_capacity < ts.capacity();
-    if Arc::get_mut(ts).is_none() {
-        let any = if walk_candidates {
-            candidates().any(|rid| hit(ts, rid))
-        } else {
-            ts.iter().any(|(&rid, &seq)| {
-                count_cleanup_visit();
-                doomed(rid, seq)
-            })
-        };
-        if !any {
-            return false;
-        }
-    }
-    let map = Arc::make_mut(ts);
-    let before = map.len();
-    if walk_candidates {
-        for rid in candidates() {
-            if hit(map, rid) {
-                map.remove(&rid);
-            }
-        }
-    } else {
-        map.retain(|&rid, &mut seq| {
-            count_cleanup_visit();
-            !doomed(rid, seq)
-        });
-    }
-    map.len() != before
-}
-
 impl SegmentManager {
     /// Add tombstone row_ids with their commit_seq (when the tombstone was created).
     /// Lock order: manifest FIRST, then tombstones (matches read paths like
@@ -72,8 +27,7 @@ impl SegmentManager {
             return;
         }
         let _manifest = self.manifest.write();
-        let mut ts_guard = self.tombstones.write();
-        let ts = Arc::make_mut(&mut *ts_guard);
+        let mut ts = self.tombstones.write();
         let mut changed = false;
         for &rid in row_ids {
             // An existing tombstone takes the new commit_seq when it differs,
@@ -91,56 +45,54 @@ impl SegmentManager {
     /// Remove tombstones only for row_ids that were in the compacted volumes.
     /// Used by partial compaction (merging a subset of volumes) where tombstones
     /// for unmerged volumes must remain.
-    pub fn remove_tombstones_for_rows(&self, row_ids: &KeySet<i64>) {
+    pub fn remove_tombstones_for_rows(&self, row_ids: &[i64]) {
         if row_ids.is_empty() {
             return;
         }
         let _manifest = self.manifest.write();
-        let mut ts_guard = self.tombstones.write();
-        let removed = remove_tombstones_where(
-            &mut ts_guard,
-            row_ids.capacity(),
-            || row_ids.iter().copied(),
-            |rid, _| row_ids.contains(&rid),
-        );
-        if removed {
+        let mut ts = self.tombstones.write();
+        let named = row_ids.iter().inspect(|_| count_cleanup_visit());
+        if ts.remove_each(named.map(|&rid| (rid, None))) {
             self.invalidate_count();
         }
     }
 
     /// Remove the tombstones a compaction applied, given as (row_id,
     /// commit_seq): each goes only while its commit_seq is still that one,
-    /// so a newer stamp stays. A shared map is copied only when one goes.
+    /// so a newer stamp stays.
     pub fn remove_applied_tombstones(&self, applied: &[(i64, u64)]) {
         if applied.is_empty() {
             return;
         }
         let _manifest = self.manifest.write();
-        let mut ts_guard = self.tombstones.write();
-        let current = |map: &KeyMap<i64, u64>, &(rid, seq): &(i64, u64)| {
-            count_cleanup_visit();
-            map.get(&rid) == Some(&seq)
-        };
-        if Arc::get_mut(&mut ts_guard).is_none() && !applied.iter().any(|p| current(&ts_guard, p)) {
-            return;
-        }
-        let map = Arc::make_mut(&mut ts_guard);
-        let before = map.len();
-        for pair in applied {
-            if current(map, pair) {
-                map.remove(&pair.0);
-            }
-        }
-        if map.len() != before {
+        let mut ts = self.tombstones.write();
+        let applied = applied.iter().inspect(|_| count_cleanup_visit());
+        if ts.remove_each(applied.map(|&(rid, seq)| (rid, Some(seq)))) {
             self.invalidate_count();
         }
     }
 
-    /// Get an Arc reference to the tombstone map. O(1) — no data clone.
+    /// The committed tombstones as of now. O(1), no data clone.
     /// Use this for read-only access (membership checks, iteration).
     /// Keys are row_ids, values are commit_seq (for snapshot filtering).
-    pub fn tombstone_set_arc(&self) -> Arc<KeyMap<i64, u64>> {
-        Arc::clone(&*self.tombstones.read())
+    pub fn tombstone_set(&self) -> TombstoneSet {
+        self.tombstones.read().snapshot()
+    }
+
+    /// The committed tombstones as of now, None while they are still those
+    /// of `read`: compared and taken under one lock
+    pub(crate) fn tombstones_since(&self, read: &TombstoneSet) -> Option<TombstoneSet> {
+        // Out of line, so a set that did not change costs its comparison alone
+        #[cold]
+        #[inline(never)]
+        fn taken(now: parking_lot::RwLockReadGuard<'_, Tombstones>) -> TombstoneSet {
+            now.snapshot()
+        }
+        let now = self.tombstones.read();
+        if now.is_same(read) {
+            return None;
+        }
+        Some(taken(now))
     }
 
     /// Check if the tombstone set is empty without cloning.
@@ -250,7 +202,9 @@ impl SegmentManager {
         if let Some(ids) = pending
             && !ids.is_empty()
         {
-            let id_vec: Vec<i64> = ids.into_keys().collect();
+            let mut id_vec: Vec<i64> = ids.into_keys().collect();
+            // The table keeps this order, and a scan asks for its rows in it
+            id_vec.sort_unstable();
             self.add_tombstones(&id_vec, commit_seq);
         }
     }

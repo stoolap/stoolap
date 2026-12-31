@@ -218,6 +218,8 @@ impl FrozenVolume {
         self.meta
             .row_order
             .get_or_init(|| {
+                #[cfg(feature = "test-failpoints")]
+                crate::storage::failpoints::volume::row_order_asked();
                 // The file's locator, when it reads and holds; else sorted
                 if let Some(order) = self.meta.locator.as_ref().and_then(|l| l.read(ids)) {
                     return Some(order);

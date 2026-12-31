@@ -443,8 +443,8 @@ impl SegmentedTable {
             let bail = std::sync::atomic::AtomicBool::new(false);
             // A volume's expression failed: the volumes not begun are not read
             let failed = std::sync::atomic::AtomicBool::new(false);
-            let hot_skip_ref = &hot_skip;
-            let tombstones_ref = &tombstones_arc;
+            let hidden =
+                &Self::hidden_in(tombstones_arc, hot_skip, volumes.iter().map(|(_, cs)| cs));
             // A side file over a key the comparisons bound names the only rows
             // the calls must look at, each read from its row group
             let walk_asks = self.side_asks(&comparisons);
@@ -746,15 +746,22 @@ impl SegmentedTable {
                                 .is_some();
                             let calls = (vol, mapping, aggregates);
                             let rows = (preds, pairs, prefiltered, shown);
-                            let fed = match prefiltered {
-                                true => feed(
+                            let fed = match shown.0.as_deref() {
+                                _ if prefiltered => feed(
                                     candidates.iter().map(|&at| g_start + at),
                                     calls,
                                     (rows, computed),
                                     state,
                                     part,
                                 )?,
-                                false => feed(g_start..g_end, calls, (rows, computed), state, part)?,
+                                None => feed(g_start..g_end, calls, (rows, computed), state, part)?,
+                                Some(bits) => feed(
+                                    ShownPositions::within(bits, g_start..g_end),
+                                    calls,
+                                    (rows, computed),
+                                    state,
+                                    part,
+                                )?,
                             };
                             let Some(mut fed) = fed else {
                                 return Ok(false);
@@ -905,7 +912,7 @@ impl SegmentedTable {
                         (preds, pairs, computed): (&[PhysPred], &[PhysPair], &[PhysComputed<'_>]),
                         walk: &mut super::secondary::SideWalk,
                         (tombstones, hot_skip, cut, deadline): (
-                            &KeyMap<i64, u64>,
+                            &TombstoneSet,
                             &KeySet<i64>,
                             &CommitCut,
                             Deadline,
@@ -1066,7 +1073,7 @@ impl SegmentedTable {
                     }
                     let mut part = empty.empty_like();
                     if let Some(mut walk) = walk {
-                        let view = (&**tombstones_ref, hot_skip_ref, &cut, deadline);
+                        let view = (&hidden.tombstones, &hidden.others, &cut, deadline);
                         let calls = (mapping, aggregates, &bail);
                         let walked = walk_candidates(
                             self,
@@ -1083,13 +1090,7 @@ impl SegmentedTable {
                         return Ok(walked.then_some(part));
                     }
 
-                    let shown = ShownRows(self.shown_rows(
-                        cs,
-                        tombstones_ref,
-                        hot_skip_ref,
-                        &cut,
-                        deadline,
-                    )?);
+                    let shown = ShownRows(self.shown_rows(cs, hidden, &cut, deadline)?);
                     // A volume that shows no row is left with its columns
                     // unread, its rows still charged a row group at a time
                     let rows_shown = |bits: &[u64]| shown_count(bits, vol.meta.row_count);

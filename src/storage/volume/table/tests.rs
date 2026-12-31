@@ -36,6 +36,19 @@ fn built(keep: TopK, offset: usize) -> Vec<i64> {
 }
 
 #[test]
+fn shown_positions_begin_and_end_inside_a_word() {
+    // Positions 3, 63, 70, 71 and 130
+    let bits = [1 << 3 | 1 << 63, 1 << 6 | 1 << 7, 1 << 2];
+    let shown = |positions| ShownPositions::within(&bits, positions).collect::<Vec<_>>();
+    assert_eq!(shown(0..192), [3, 63, 70, 71, 130]);
+    assert_eq!(shown(4..71), [63, 70]);
+    assert_eq!(shown(71..130), [71]);
+    assert_eq!(shown(128..131), [130]);
+    assert!(shown(131..192).is_empty());
+    assert!(shown(192..192).is_empty());
+}
+
+#[test]
 fn kept_rows_let_a_volume_go_when_the_next_one_begins() {
     use super::super::writer::{ColSource, ColumnMapping};
     let schema = test_schema();

@@ -13,11 +13,10 @@
 // limitations under the License.
 
 use super::*;
+use crate::storage::volume::hidden_rows::Way;
+
 /// The tombstones and the volumes an aggregate reads, taken together
-pub(super) type ColdView = (
-    Arc<crate::common::KeyMap<i64, u64>>,
-    Arc<Vec<(u64, super::manifest::ColdSegment)>>,
-);
+pub(super) type ColdView = (TombstoneSet, Arc<Vec<(u64, super::manifest::ColdSegment)>>);
 
 /// How many positions below `rows` have their bit set
 pub(super) fn shown_count(bits: &[u64], rows: usize) -> u64 {
@@ -41,6 +40,21 @@ pub(super) struct ShownPositions<'a> {
     pub(super) at: usize,
     pub(super) base: usize,
     pub(super) word: u64,
+}
+
+impl<'a> ShownPositions<'a> {
+    /// Those of `positions` whose bit is set
+    pub(super) fn within(bits: &'a [u64], positions: std::ops::Range<usize>) -> Self {
+        let first = positions.start / 64;
+        let word = bits.get(first).unwrap_or(&0);
+        Self {
+            bits: Some(bits),
+            rows: positions.end,
+            at: first + 1,
+            base: first * 64,
+            word: word & u64::MAX << (positions.start % 64),
+        }
+    }
 }
 
 impl Iterator for ShownPositions<'_> {
@@ -305,7 +319,9 @@ impl SegmentedTable {
 
     /// The tombstones, then the volumes, of `cold_view`, with no hot ids
     pub(super) fn cold_volumes(&self, lazy: bool) -> Result<ColdView> {
-        let tombstones = self.segment_mgr.tombstone_set_arc();
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::volume::cold_view_asked();
+        let tombstones = self.segment_mgr.tombstone_set();
         #[cfg(feature = "test-failpoints")]
         crate::storage::failpoints::volume::cold_view_begun();
         let volumes = if lazy {
@@ -316,6 +332,19 @@ impl SegmentedTable {
         #[cfg(feature = "test-failpoints")]
         crate::storage::failpoints::volume::cold_view_taken();
         Ok((tombstones, self.newest_born(volumes)))
+    }
+
+    /// What an aggregate over `volumes` passes over in them
+    pub(super) fn hidden_in<'a>(
+        tombstones: TombstoneSet,
+        hot_skip: KeySet<i64>,
+        volumes: impl IntoIterator<Item = &'a super::manifest::ColdSegment>,
+    ) -> HiddenRows {
+        let hidden = HiddenRows::new(tombstones, hot_skip);
+        for cs in volumes {
+            hidden.will_read(&cs.volume.meta.row_ids, cs.volume.meta.row_count);
+        }
+        hidden
     }
 
     /// Adds to `hot_skip` the hot ids and pending tombstones that hide
@@ -336,69 +365,72 @@ impl SegmentedTable {
     }
 
     /// The positions of `cs` the statement sees, as bits; None when it sees
-    /// every row. Each tombstoned or hot id is located in the volume, or,
-    /// when their searches would read more than one pass over the rows,
-    /// each row's id is looked up
+    /// every row. Each hidden id is located in the volume, or each row's is
+    /// read from the marks or looked up, whichever costs least
     pub(super) fn shown_rows(
         &self,
         cs: &super::manifest::ColdSegment,
-        tombstones: &KeyMap<i64, u64>,
-        hot_skip: &KeySet<i64>,
+        hidden: &HiddenRows,
         cut: &CommitCut,
         deadline: Deadline,
     ) -> Result<Option<Vec<u64>>> {
         let vol = &cs.volume;
         let rows = vol.meta.row_count;
-        let hidden = tombstones.len() + hot_skip.len();
-        if cs.visible.is_none() && hidden == 0 {
+        let (tombstones, hot_skip) = (&hidden.tombstones, &hidden.others);
+        if cs.visible.is_none() && hidden.is_empty() {
             return Ok(None);
         }
+        let row_ids = vol.row_ids()?;
         let mut bits = match &cs.visible {
             Some(bits) => bits.to_vec(),
             None => vec![u64::MAX; rows.div_ceil(64)],
         };
         let mut cleared = false;
-        let mut hide = |i: usize| {
-            bits[i >> 6] &= !(1u64 << (i & 63));
-            cleared = true;
-        };
-        let search_reads = (usize::BITS - rows.leading_zeros()) as usize;
-        if hidden.saturating_mul(search_reads) <= rows {
-            let mut unpaid = 0;
-            for (&id, &seq) in tombstones.iter() {
-                unpaid += 1;
-                if unpaid == CHARGE_BEAT {
-                    unpaid = 0;
-                    deadline.charge(DeadlineSite::StorageRead, CHARGE_BEAT)?;
-                }
-                if let Some(i) = vol
-                    .locate(id)
-                    .filter(|_| self.is_tombstone_visible(seq, cut))
-                {
-                    hide(i);
-                }
-            }
-            for &id in hot_skip.iter() {
-                unpaid += 1;
-                if unpaid == CHARGE_BEAT {
-                    unpaid = 0;
-                    deadline.charge(DeadlineSite::StorageRead, CHARGE_BEAT)?;
-                }
-                if let Some(i) = vol.locate(id) {
-                    hide(i);
-                }
-            }
-        } else {
-            let row_ids = vol.row_ids()?;
-            let mut ids = Vec::new();
-            for start in (0..row_ids.len()).step_by(CHARGE_BEAT) {
-                let end = (start + CHARGE_BEAT).min(row_ids.len());
-                deadline.charge(DeadlineSite::StorageRead, end - start)?;
-                row_ids.copy_into(start..end, &mut ids);
-                for (at, &id) in (start..).zip(&ids) {
-                    if hot_skip.contains(&id) || self.is_row_tombstoned(tombstones, id, cut) {
-                        hide(at);
+        let sees = cut.shows_each(self.view.as_ref());
+        match hidden.way_for(row_ids, rows) {
+            Way::Locate => {
+                let mut hide = |i: usize| {
+                    bits[i >> 6] &= !(1u64 << (i & 63));
+                    cleared = true;
+                };
+                let mut unpaid = 0;
+                for (id, seq) in tombstones.iter() {
+                    deadline.charge_one(DeadlineSite::StorageRead, &mut unpaid)?;
+                    if let Some(i) = vol.locate(id).filter(|_| sees(seq)) {
+                        hide(i);
                     }
+                }
+                for &id in hot_skip.iter() {
+                    deadline.charge_one(DeadlineSite::StorageRead, &mut unpaid)?;
+                    if let Some(i) = vol.locate(id) {
+                        hide(i);
+                    }
+                }
+            }
+            Way::Marks => {
+                let marks = hidden.marks(sees, deadline)?;
+                for (beat, words) in bits.chunks_mut(CHARGE_BEAT / 64).enumerate() {
+                    let start = beat * CHARGE_BEAT;
+                    let charged = CHARGE_BEAT.min(rows - start);
+                    deadline.charge(DeadlineSite::StorageRead, charged)?;
+                    for (at, word) in words.iter_mut().enumerate() {
+                        let from = start + at * 64;
+                        let gone = hidden.marked(marks, row_ids, from..rows.min(from + 64), sees);
+                        *word &= !gone;
+                        cleared |= gone != 0;
+                    }
+                }
+            }
+            Way::Ask => {
+                for (at, word) in bits.iter_mut().enumerate() {
+                    let from = at * 64;
+                    if from % CHARGE_BEAT == 0 {
+                        let beat = CHARGE_BEAT.min(rows - from);
+                        deadline.charge(DeadlineSite::StorageRead, beat)?;
+                    }
+                    let gone = hidden.ask(row_ids, from..rows.min(from + 64), sees);
+                    *word &= !gone;
+                    cleared |= gone != 0;
                 }
             }
         }
@@ -435,11 +467,7 @@ impl SegmentedTable {
     /// one `cut` counts and the statement view sees
     #[inline]
     fn sees_commit(&self, commit_seq: i64, cut: &CommitCut) -> bool {
-        cut.sees(commit_seq)
-            && self
-                .view
-                .as_ref()
-                .is_none_or(|view| view.sees_commit(commit_seq))
+        cut.shows(commit_seq, self.view.as_ref())
     }
 
     /// Whether this handle's reads at `cut` see the rows of `cs`: none of a
@@ -504,13 +532,13 @@ impl SegmentedTable {
     #[inline]
     pub(super) fn is_row_tombstoned(
         &self,
-        tombstones: &KeyMap<i64, u64>,
+        tombstones: &TombstoneSet,
         row_id: i64,
         cut: &CommitCut,
     ) -> bool {
         tombstones
             .get(&row_id)
-            .is_some_and(|&seq| self.is_tombstone_visible(seq, cut))
+            .is_some_and(|seq| self.is_tombstone_visible(seq, cut))
     }
 
     /// Whether this handle shows the sealed row at position `i` of `cs`,
@@ -522,7 +550,7 @@ impl SegmentedTable {
         cs: &super::manifest::ColdSegment,
         i: usize,
         row_id: i64,
-        tombstones: &KeyMap<i64, u64>,
+        tombstones: &TombstoneSet,
         hot_skip: &KeySet<i64>,
         cut: &CommitCut,
     ) -> bool {
@@ -537,7 +565,7 @@ impl SegmentedTable {
         cs: &super::manifest::ColdSegment,
         i: usize,
         row_id: i64,
-        tombstones: &KeyMap<i64, u64>,
+        tombstones: &TombstoneSet,
         cut: &CommitCut,
     ) -> bool {
         cs.is_visible(i) && !self.is_row_tombstoned(tombstones, row_id, cut)
@@ -549,7 +577,7 @@ impl SegmentedTable {
         &self,
         cs: &super::manifest::ColdSegment,
         (i, row_id): (usize, i64),
-        tombstones: &KeyMap<i64, u64>,
+        tombstones: &TombstoneSet,
         decides: &HotDecides,
         cut: &CommitCut,
     ) -> Result<bool> {
@@ -584,11 +612,11 @@ impl SegmentedTable {
         &self,
         cs: &super::manifest::ColdSegment,
         row_ids: &RowIds,
-        tombstones: &KeyMap<i64, u64>,
-        hot_skip: &KeySet<i64>,
+        hidden: &HiddenRows,
         cut: &CommitCut,
         deadline: Deadline,
     ) -> Result<bool> {
+        let (tombstones, hot_skip) = (&hidden.tombstones, &hidden.others);
         for mut rows in row_groups(0..cs.volume.meta.row_count) {
             deadline.charge(DeadlineSite::StorageAggregate, rows.len())?;
             if rows.any(|i| self.shows_cold_row(cs, i, row_ids.at(i), tombstones, hot_skip, cut)) {

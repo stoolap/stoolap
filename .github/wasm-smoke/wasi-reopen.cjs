@@ -14,8 +14,8 @@
 
 // Opens a file database through the wasm32-wasip1 C API, runs ANALYZE (which
 // gives the database a secondary index, so closing it builds a side file),
-// closes it and opens it again. A Rust panic surfaces as a wasm trap, which
-// fails the run.
+// closes it and opens it again. Then scans sealed rows beside hidden ids far
+// from theirs. A Rust panic surfaces as a wasm trap, which fails the run.
 // Usage: node wasi-reopen.cjs <stoolap.wasm>
 
 const fs = require("fs");
@@ -100,10 +100,28 @@ if (sideFiles(hostDir).length === 0) {
 
 db = open();
 const affected = exec(db, "UPDATE t SET v = 2 WHERE id = 1");
+
+// Each far id below is 2^32 away from one of the rows 1500 to 1502, which a
+// 32-bit offset would take it for. Closing the database seals its rows
+exec(db, "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER)");
+exec(db, "CREATE TABLE copied (id INTEGER PRIMARY KEY, v INTEGER)");
+exec(db, "INSERT INTO s SELECT value, value FROM generate_series(0, 9999)");
+close(db);
+db = open();
+exec(db, "INSERT INTO s VALUES (4294968796, 20000)");
+close(db);
+db = open();
+exec(db, "DELETE FROM s WHERE id = 4294968796");
+exec(db, "INSERT INTO s VALUES (4294968797, 1), (-4294965794, 1)");
+const copied = exec(db, "INSERT INTO copied SELECT id, v FROM s WHERE v < 10000");
 close(db);
 fs.rmSync(hostDir, { recursive: true, force: true });
 
 if (affected !== 1n) {
   console.error(`the reopened database updated ${affected} rows, 1 expected`);
+  process.exit(1);
+}
+if (copied !== 10002n) {
+  console.error(`the scan of sealed and new rows gave ${copied} rows, 10002 expected`);
   process.exit(1);
 }

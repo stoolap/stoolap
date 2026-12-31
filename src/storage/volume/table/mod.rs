@@ -89,7 +89,8 @@ use crate::storage::traits::{
 };
 
 use super::column::ZoneMap;
-use super::manifest::{Pending, SegmentManager};
+use super::hidden_rows::{HiddenRows, ShownWindow};
+use super::manifest::{Pending, SegmentManager, TombstoneSet};
 use super::row_ids::{GroupRowIds, RowIds};
 use super::scanner::{zone_rules_out, RowVecScanner, VolumeScanner};
 use super::side_index::{resolve, ByteRange, Capability, Domain, KeyKind, Resolved, SideIndexDef};

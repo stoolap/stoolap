@@ -19,8 +19,9 @@
 
 use std::path::{Path, PathBuf};
 
+use stoolap::storage::traits::Engine;
 use stoolap::test_failpoints::{volume_loads, FailpointGuard};
-use stoolap::Database;
+use stoolap::{Database, Value};
 
 const ROWS: i64 = 1_000;
 
@@ -120,6 +121,37 @@ fn a_damaged_volume_the_statement_prunes_does_not_fail_it() {
     let newest = vol_files(dir.path()).pop().unwrap();
     std::fs::write(&newest, b"damaged").unwrap();
     db.execute("DELETE FROM t WHERE id = 5", ()).unwrap();
+}
+
+/// The id and `v` of each row of `t` that `ids` name, by id
+fn fetch(db: &Database, ids: &[i64]) -> Vec<(i64, Value)> {
+    let engine = db.engine();
+    let (_, token) = engine.get_version_store("t").unwrap().schema_and_token();
+    let rows = engine.fetch_rows_by_ids("t", ids, token).unwrap();
+    let mut rows: Vec<_> = rows.iter().map(|(id, row)| (*id, row[2].clone())).collect();
+    rows.sort_unstable_by_key(|(id, _)| *id);
+    rows
+}
+
+/// A read of several ids lists sixteen volumes in place and more in a buffer,
+/// one of a single id lists none
+#[test]
+fn a_read_by_key_gives_the_newest_copy_among_few_volumes_and_many() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = cold_table(dir.path(), 1);
+    for volumes in 2..=18i64 {
+        let sql = format!("UPDATE t SET v = {volumes} WHERE id IN (1, 1000)");
+        db.execute(&sql, ()).unwrap();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        assert_eq!(db.engine().cold_volumes_for_test("t").0, volumes as usize);
+        let held = [(1, volumes), (500, 0), (1000, volumes)].map(|(id, v)| (id, Value::from(v)));
+        assert_eq!(fetch(&db, &[1, 500, 1000, 1001]), held, "{volumes} volumes");
+        for row in held {
+            assert_eq!(fetch(&db, &[row.0]), [row], "{volumes} volumes");
+        }
+        assert!(fetch(&db, &[1001]).is_empty(), "{volumes} volumes");
+    }
 }
 
 fn count(db: &Database) -> i64 {
