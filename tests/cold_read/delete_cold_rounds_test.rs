@@ -925,6 +925,105 @@ fn a_deadline_that_passes_while_the_claims_look_for_their_rows_lets_them_go() {
     assert_eq!((updated, deleted), ((true, true), (true, true)));
 }
 
+/// Another transaction's UPDATE of row 1, setting `x` to 5; None when it did
+/// not finish in time
+type Rival = Option<stoolap::core::Result<i64>>;
+
+struct SharedClaim {
+    updated: stoolap::core::Result<i32>,
+    /// The second handle was cancelled
+    cancelled: bool,
+    /// Right after the second handle, and once the UPDATE was done
+    rivals: (Rival, Rival),
+    /// Row 1's `x` once the transaction has committed
+    x: i64,
+}
+
+/// An UPDATE that has claimed sealed row 1 and whose setter, on hot row 100,
+/// updates row 1 through a second handle of its transaction, whose deadline
+/// passes while its claims look for the row. `given_up` when the setter fails
+/// with it
+fn a_claim_shared_with_a_cancelled_handle(given_up: bool) -> SharedClaim {
+    use stoolap::core::{Row, Value};
+    use stoolap::test_failpoints::{
+        after_claim_volumes_taken, after_cold_round_settled, an_hour_away, keep_deadlines,
+        pass_deadline_at_here,
+    };
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    seal_rows(&db, &[(1, 10), (2, 20)]);
+    seal_rows(&db, &[(3, 30)]);
+    db.execute("INSERT INTO t VALUES (100, 0, 0)", ()).unwrap();
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let mut outer = txn.get_table("t").unwrap();
+    let mut inner = txn.get_table("t").unwrap();
+    let rival = || {
+        let db = db.clone();
+        on_thread(move || db.execute("UPDATE t SET x = 5 WHERE id = 1", ()))
+    };
+    let (mut cancelled, mut rival_then) = (false, None);
+    let mut set = |id: i64, mut row: Row| {
+        row.set(1, Value::Integer(9))?;
+        if id != 100 {
+            return Ok((row, true));
+        }
+        let other = db.clone();
+        after_cold_round_settled(move || {
+            assert!(delete_and_compact_away_apart(&other, 3));
+            after_claim_volumes_taken(|| pass_deadline_at_here(DeadlineSite::StorageUpdate));
+        });
+        let mut set = |_: i64, mut row: Row| {
+            row.set(1, Value::Integer(8))?;
+            Ok((row, true))
+        };
+        let updated = inner.update_by_row_ids_with_deadline(&[1], &mut set, an_hour_away());
+        keep_deadlines();
+        cancelled = matches!(updated, Err(Error::QueryCancelled));
+        rival_then = rival();
+        match (given_up, updated) {
+            (true, Err(e)) => Err(e),
+            _ => Ok((row, true)),
+        }
+    };
+    let updated = outer.update_by_row_ids(&[1, 100], &mut set);
+    let rivals = (rival_then, rival());
+    drop((outer, inner));
+    txn.commit().unwrap();
+    SharedClaim {
+        updated,
+        cancelled,
+        rivals,
+        x: count(&db, "SELECT x FROM t WHERE id = 1"),
+    }
+}
+
+fn refused(rival: &Rival) -> bool {
+    rival.as_ref().is_some_and(is_write_conflict)
+}
+
+#[test]
+fn a_claim_two_failed_statements_of_a_transaction_took_goes_with_the_second() {
+    let ran = a_claim_shared_with_a_cancelled_handle(true);
+    let (then, after) = ran.rivals;
+    assert!(ran.cancelled);
+    assert!(matches!(ran.updated, Err(Error::QueryCancelled)));
+    assert!(refused(&then), "{then:?}");
+    assert!(matches!(after, Some(Ok(1))), "{after:?}");
+    assert_eq!(ran.x, 5, "the other transaction's row");
+}
+
+#[test]
+fn a_claim_a_statement_still_needs_stays_when_another_of_its_transaction_fails() {
+    let ran = a_claim_shared_with_a_cancelled_handle(false);
+    let (then, after) = ran.rivals;
+    assert!(ran.cancelled);
+    assert_eq!(ran.updated.ok(), Some(2));
+    assert!(refused(&then), "{then:?}");
+    assert!(refused(&after), "{after:?}");
+    assert_eq!(ran.x, 9, "the row of the statement that went on");
+}
+
 #[test]
 fn a_row_another_commit_made_hot_before_its_tombstone_fails_the_delete_before_any_change() {
     let _guard = FailpointGuard::new();

@@ -860,8 +860,8 @@ pub trait Table: Send + Sync + AsTable {
         Ok(())
     }
 
-    /// Lets go of a claim `try_claim_row` took, unless another claim of the
-    /// transaction met it or the row was written since
+    /// Lets go of a claim `try_claim_row` took; the row stays claimed while
+    /// another claim of the transaction on it stands or it was written since
     fn release_claim(&self, _row_id: i64) {}
 
     /// Claims a sealed row an UPDATE matched and left as it is, held until

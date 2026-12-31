@@ -159,7 +159,7 @@ fn test_write_set_entry_clone() {
     let entry = WriteSetEntry {
         read_version: Some(version),
         sealed: false,
-        shared: false,
+        claims: 1,
     };
 
     let cloned = entry.clone();
@@ -169,7 +169,7 @@ fn test_write_set_entry_clone() {
     let empty_entry = WriteSetEntry {
         read_version: None,
         sealed: false,
-        shared: false,
+        claims: 1,
     };
     let cloned_empty = empty_entry.clone();
     assert!(cloned_empty.read_version.is_none());
