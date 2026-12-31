@@ -194,6 +194,8 @@ pub struct GroupedAggregates {
     cap: usize,
     /// The first error a row's argument raised, the statement's
     failed: Option<crate::core::Error>,
+    /// How the storage read the rows, in bits of its own
+    read_marks: u32,
 }
 
 impl GroupedAggregates {
@@ -209,7 +211,18 @@ impl GroupedAggregates {
             groups: 0,
             cap: usize::MAX,
             failed: None,
+            read_marks: 0,
         }
+    }
+
+    /// Adds the storage's `marks` to those of the rows read so far
+    pub(crate) fn mark_read(&mut self, marks: u32) {
+        self.read_marks |= marks;
+    }
+
+    /// The marks of every read merged into these groups
+    pub(crate) fn read_marks(&self) -> u32 {
+        self.read_marks
     }
 
     /// Keeps the first error a row's argument raised, which `into_rows`
@@ -367,6 +380,7 @@ impl GroupedAggregates {
     /// Folds the groups of a run over other rows into these, see `can_merge`
     pub fn merge(&mut self, other: GroupedAggregates) {
         debug_assert!(self.can_merge(), "merge needs runs that merge");
+        self.mark_read(other.read_marks);
         if let Some(error) = other.failed {
             self.fail(error);
         }

@@ -436,7 +436,8 @@ impl SegmentedTable {
             let bail = std::sync::atomic::AtomicBool::new(false);
             // A volume's expression failed: the volumes not begun are not read
             let failed = std::sync::atomic::AtomicBool::new(false);
-            // The `ProofPath`s the volumes took, a bit each, noted at the end
+            // The `ProofPath`s the volumes took, a bit each, which the groups
+            // carry to the caller that answers from them
             let proofs = std::sync::atomic::AtomicU32::new(0);
             let hidden =
                 &Self::hidden_in(tombstones_arc, hot_skip, volumes.iter().map(|(_, cs)| cs));
@@ -1256,7 +1257,7 @@ impl SegmentedTable {
             self.check_cold()?;
             // A run whose last charge read no clock is checked once more
             deadline.check()?;
-            ProofPath::note(&proofs);
+            groups.mark_read(proofs.into_inner());
             Ok(Some(Some(groups)))
         })
     }

@@ -15,6 +15,7 @@
 use super::*;
 use crate::executor::as_of::{AsOfAnswer, AsOfPath};
 use crate::functions::aggregate::GroupedAggregates;
+use crate::storage::scan_path::ProofPath;
 
 /// What a name in a FROM reads
 pub(super) enum Named<'c> {
@@ -1430,6 +1431,7 @@ impl Executor {
         let source = match source {
             StatementSource::AsOfGroups(.., groups) => {
                 AsOfPath::Grouped.taken();
+                ProofPath::note(groups.read_marks());
                 let names = (
                     prepared.calls.and_then(|calls| calls.alone.as_ref()),
                     prepared.calls,

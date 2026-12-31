@@ -357,6 +357,33 @@ fn as_of_merges_typed_aggregates_over_the_same_view() {
         .any(|line| line.contains("as_of.grouped")));
 }
 
+/// The table's volume proves that each of its rows had begun; a history of
+/// hot rows alone leaves both tables' rows to the general read
+#[test]
+fn as_of_names_the_proofs_of_the_groups_it_answers_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    run(&db, CREATE);
+    run(&db, "INSERT INTO t VALUES (1, 4, 'a'), (2, 8, 'b')");
+    run(&db, "PRAGMA CHECKPOINT");
+    run(&db, "INSERT INTO t VALUES (3, 5, 'c')");
+    run(&db, "UPDATE t SET n = 6 WHERE id = 3");
+    let time = last_commit(&db);
+    let sql = "SELECT COUNT(*), SUM(n) FROM t AS OF TIMESTAMP $1";
+    for (history, proved) in [("hot", false), ("sealed", true)] {
+        assert_eq!(rows(&db, sql, time), ["3|18"], "{history}");
+        let plan = rows(&db, &format!("EXPLAIN ANALYZE {sql}"), time);
+        let named = |path: &str| plan.iter().any(|line| line.contains(path));
+        assert_eq!(named("as_of.grouped"), proved, "{history}: {plan:?}");
+        assert_eq!(
+            named("volume.condition_proved"),
+            proved,
+            "{history}: {plan:?}"
+        );
+        run(&db, "PRAGMA CHECKPOINT");
+    }
+}
+
 #[test]
 fn each_time_answers_alike_however_its_rows_are_stored() {
     for (layout, seal_each) in [("memory", false), ("file", false), ("sealed", true)] {

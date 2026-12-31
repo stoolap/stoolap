@@ -82,10 +82,10 @@ impl ProofPath {
         taken.fetch_or(1 << self as u32, Ordering::Relaxed);
     }
 
-    /// Notes the paths marked in `taken`, on the statement's own thread
+    /// Notes the paths marked in `taken`, the marks of the groups a statement
+    /// answers from, on the statement's own thread
     #[inline]
-    pub(crate) fn note(taken: &AtomicU32) {
-        let taken = taken.load(Ordering::Relaxed);
+    pub(crate) fn note(taken: u32) {
         if taken != 0 {
             Self::note_marked(taken);
         }

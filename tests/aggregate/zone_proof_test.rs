@@ -287,6 +287,60 @@ fn a_float_sum_of_two_volumes_merges_by_the_sizes_of_their_rows() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The volumes prove the condition, and the general path then answers
+#[test]
+fn a_sum_the_executor_declines_names_no_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!("file://{}/declined", dir.path().display())).unwrap();
+    run(
+        &db,
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v FLOAT, g INTEGER)",
+            "INSERT INTO t VALUES (1, 4e307, 5), (2, -4e307, 5)",
+            "PRAGMA CHECKPOINT",
+            "INSERT INTO t VALUES (3, 4e307, 5), (4, -4e307, 5)",
+            "PRAGMA CHECKPOINT",
+        ],
+    );
+    let mut wrong = Vec::new();
+    for (sql, expected, storage, proofs) in [
+        (
+            "SELECT SUM(v) FROM t WHERE id >= 1",
+            &["Some(Float(0.0))"][..],
+            false,
+            &[][..],
+        ),
+        (
+            "SELECT g, SUM(v) FROM t WHERE id >= 1 GROUP BY g",
+            &["Some(Integer(5)), Some(Float(0.0))"],
+            false,
+            &[],
+        ),
+        (
+            "SELECT MAX(v) FROM t WHERE id >= 1",
+            &["Some(Float(4e307))"],
+            true,
+            &[CONDITION, STATISTICS],
+        ),
+        (
+            "SELECT g, MAX(v) FROM t WHERE id >= 1 GROUP BY g",
+            &["Some(Integer(5)), Some(Float(4e307))"],
+            true,
+            &[CONDITION],
+        ),
+    ] {
+        reset_aggregate_paths();
+        take_proof_paths();
+        let given = answer(&db, sql).unwrap();
+        let (paths, taken) = (aggregate_paths_taken(), take_proof_paths());
+        let by_volumes = paths.iter().any(|path| path.starts_with("storage"));
+        if given[1..] != *expected || by_volumes != storage || taken != proofs {
+            wrong.push(format!("{sql}: {given:?}, {paths:?}, proofs {taken:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Four row groups of a sorted column that holds one value, none decoded yet
 #[test]
 fn a_proved_condition_decodes_no_block_of_its_sorted_column() {

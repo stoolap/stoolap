@@ -26,6 +26,7 @@ use crate::planner::GroupedSource;
 use crate::storage::expression::Expression as StorageExpr;
 use crate::storage::index::id_list::GroupIds;
 use crate::storage::mvcc::version_store::GroupBy;
+use crate::storage::scan_path::ProofPath;
 use crate::storage::traits::{QueryResult, Table};
 
 use std::sync::Arc;
@@ -587,19 +588,22 @@ impl Executor {
             })
             .collect();
         let sums = (ops.iter()).any(|(op, _)| matches!(op, AggregateOp::Sum | AggregateOp::Avg));
-        let rows = match table.compute_grouped_aggregates(&keys, &ops, filter, deadline)? {
+        let groups = match table.compute_grouped_aggregates(&keys, &ops, filter, deadline)? {
             // A FLOAT sum the order of its rows may take past the range is
             // the rows' to add, in the statement's order
-            Some(groups) if !sums || groups.sums_in_any_order() => groups.into_rows(),
+            Some(groups) if !sums || groups.sums_in_any_order() => groups,
             _ => return Ok(None),
         };
-        match rows {
-            Ok(rows) => Ok(Some(rows)),
+        let marks = groups.read_marks();
+        match groups.into_rows() {
             // Under a computed key the rows are read in the table's order,
             // and a call's error may be another row's than the one the
             // statement's own read meets first, so that read decides
             Err(_) if computed => Ok(None),
-            Err(error) => Err(error),
+            answer => {
+                ProofPath::note(marks);
+                answer.map(Some)
+            }
         }
     }
 
