@@ -44,6 +44,7 @@ use crate::storage::mvcc::commit_log::HistoricalCut;
 use crate::storage::mvcc::registry::StatementView;
 use crate::storage::mvcc::table::pk_conjunct_id;
 use crate::storage::mvcc::version_store::{AggregateCall, AggregateInput, AggregateOp};
+use crate::storage::traits::table::KeyPast;
 use crate::storage::traits::{ScanAccess, Table};
 
 /// One table a statement reads AS OF, in lower case, and how
@@ -167,6 +168,7 @@ pub(crate) enum AsOfPath {
     OwnedRows,
     OrderedRows,
     Grouped,
+    KeyVersion,
 }
 
 impl AsOfPath {
@@ -177,6 +179,7 @@ impl AsOfPath {
             Self::OwnedRows => "owned_rows",
             Self::OrderedRows => "ordered_rows",
             Self::Grouped => "grouped",
+            Self::KeyVersion => "key_version",
         };
         crate::common::path_trace::note("as_of", name);
     }
@@ -566,6 +569,10 @@ impl Executor {
             needed[from_at] = true;
             needed[key_at] = true;
         }
+        let has_begun = |row: &Row, from_at: usize| match row.get(from_at) {
+            Some(Value::Timestamp(from)) => *from <= moment,
+            _ => false,
+        };
         let began = || ComparisonExpr::lte(VALID_FROM, Value::Timestamp(moment));
         let current = asked_of(schema, [began()], &conditions, ctx);
         let mut aggregate = None;
@@ -576,16 +583,15 @@ impl Executor {
         {
             aggregate = Some((calls, groups));
         }
-        let mut rows = match pk_conjunct_id(&current, schema) {
+        let key = pk_conjunct_id(&current, schema);
+        let mut rows = match key {
             // The current row by its key alone: one valid at `time` is the
             // answer whatever the conditions say of it, and an image of it
             // the history holds is of another time
             Some(id) => {
                 let every = ConstBoolExpr::true_expr();
                 let mut rows = table.fetch_rows_by_ids(&[id], &every, deadline)?;
-                rows.retain(|(_, row)| {
-                    matches!(row.get(from_at), Some(Value::Timestamp(from)) if *from <= moment)
-                });
+                rows.retain(|(_, row)| has_begun(row, from_at));
                 if !rows.is_empty() {
                     holds(&*table, name)?;
                     return Ok((columns, AsOfAnswer::Rows(rows, false)));
@@ -611,8 +617,10 @@ impl Executor {
         let (Some(places), Some(to_at)) = (places, place(VALID_TO)) else {
             return Err(changed());
         };
-        let ended = ComparisonExpr::new(VALID_TO, Operator::Gt, Value::Timestamp(moment));
-        let past = asked_of(kept, [began(), ended], &conditions, ctx);
+        let past = || {
+            let ended = ComparisonExpr::new(VALID_TO, Operator::Gt, Value::Timestamp(moment));
+            asked_of(kept, [began(), ended], &conditions, ctx)
+        };
         if let Some((mut calls, mut groups)) = aggregate {
             for (_, input) in &mut calls {
                 if let AggregateInput::Column(column) = input {
@@ -620,7 +628,7 @@ impl Executor {
                 }
             }
             if let Some(older) =
-                history.compute_grouped_aggregates(&[], &calls, Some(&past), deadline)?
+                history.compute_grouped_aggregates(&[], &calls, Some(&past()), deadline)?
             {
                 holds(&*table, name)?;
                 holds(&*history, &history_name)?;
@@ -637,7 +645,26 @@ impl Executor {
             mask[to_at] = true;
             mask
         });
-        let images = rows_asked(&*history, &past, needed.as_deref(), deadline)?;
+        let images = match key {
+            // Of one key's versions, whose ends rise with their row ids, only
+            // the first to end after `time` can be of it; it is no version
+            // of `time` when the row was deleted then
+            Some(id) => {
+                AsOfPath::KeyVersion.taken();
+                let asks = KeyPast {
+                    key: (places[key_at], id),
+                    past: (to_at, moment),
+                    began: places[from_at],
+                };
+                let mut images = RowVec::new();
+                images.extend(
+                    (history.first_row_past(&asks, needed.as_deref(), deadline)?)
+                        .filter(|(_, row)| has_begun(row, places[from_at])),
+                );
+                images
+            }
+            None => rows_asked(&*history, &past(), needed.as_deref(), deadline)?,
+        };
         #[cfg(feature = "test-failpoints")]
         super::failpoints::history_read();
         match deadline.is_none() {

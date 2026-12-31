@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::super::secondary::tests::SERIAL;
+use super::super::side_index::SideIndexDef;
 use super::super::writer::VolumeBuilder;
 use super::top_k::{KeptRows, TopK};
 use super::*;
 use crate::core::SchemaBuilder;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::super::manifest::SegmentMeta;
 
@@ -227,6 +229,7 @@ fn a_sealed_select_shares_columns_and_can_transfer_its_rows() {
 struct MockHotTable {
     schema: Schema,
     rows: Vec<(i64, Row)>,
+    side: Option<SideIndexDef>,
     /// Ids with a hot version no reader sees
     unseen: Vec<i64>,
     hint: usize,
@@ -237,6 +240,7 @@ impl MockHotTable {
         Self {
             schema,
             rows,
+            side: None,
             unseen: Vec::new(),
             hint: usize::MAX,
         }
@@ -271,6 +275,11 @@ impl Table for MockHotTable {
     }
     fn schema(&self) -> &Schema {
         &self.schema
+    }
+    fn for_each_side_index_def(&self, each: &mut dyn FnMut(SideIndexDef)) {
+        if let Some(def) = &self.side {
+            each(def.clone());
+        }
     }
     fn for_each_unique_non_pk_index(
         &self,
@@ -862,6 +871,385 @@ fn cold_rows_added_in_any_order_are_found_by_id() {
     assert!(!mgr.row_exists(2).unwrap());
     assert!(mgr.row_exists(1).unwrap());
     assert!(mgr.row_exists(3).unwrap());
+}
+
+/// The first row of a key past a time is the one of smallest id wherever
+/// the rows stand: volumes whose ids overlap or are in no order, rows
+/// tombstoned, and rows still hot
+#[test]
+fn the_first_row_past_a_time_is_found_in_volumes_of_any_layout() {
+    let schema = SchemaBuilder::new("h")
+        .column("id", DataType::Integer, false, false)
+        .column("ended", DataType::Timestamp, false, false)
+        .column("began", DataType::Timestamp, false, false)
+        .build();
+    let time = chrono::DateTime::from_timestamp_nanos;
+    let mut seed = 7u64;
+    let mut next = |below: u64| {
+        seed = (seed.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+        (seed >> 33) % below
+    };
+    for case in 0..60 {
+        // Each id in one of three volumes or hot, four keys among them
+        let rows: Vec<(i64, i64, u64)> = (1..=40).map(|id| (id, next(4) as i64, next(4))).collect();
+        let row = |id: i64, key: i64| {
+            let (ended, began) = (time(id * 10), time(id * 10 - 45));
+            Row::from_values(vec![
+                Value::Integer(key),
+                Value::Timestamp(ended),
+                Value::Timestamp(began),
+            ])
+        };
+        let mgr = Arc::new(SegmentManager::new("h", None));
+        for place in 0..3 {
+            let mut held: Vec<_> = rows.iter().filter(|(.., at)| *at == place).collect();
+            if held.is_empty() {
+                continue;
+            }
+            let bounds = (held[0].0, held[held.len() - 1].0);
+            let mut builder = VolumeBuilder::with_capacity(&schema, held.len());
+            if next(2) == 0 {
+                builder.allow_any_row_order();
+                held.sort_by_key(|(id, ..)| (id * 7) % 41);
+            }
+            for (id, key, _) in &held {
+                builder.add_row(*id, &row(*id, *key));
+            }
+            let meta = SegmentMeta {
+                segment_id: place + 1,
+                file_path: PathBuf::from("h.vol"),
+                row_count: held.len(),
+                min_row_id: bounds.0,
+                max_row_id: bounds.1,
+                schema_version: 0,
+                creation_lsn: 0,
+                seal_seq: 0,
+            };
+            let volume = Arc::new(builder.finish().unwrap());
+            mgr.register_segment(place + 1, volume, meta, None).unwrap();
+        }
+        let hot = (rows.iter().filter(|(.., at)| *at == 3))
+            .map(|(id, key, _)| (*id, row(*id, *key)))
+            .collect();
+        let hot = MockHotTable::new(schema.clone(), hot);
+        let mut table = SegmentedTable::new(Box::new(hot), Arc::clone(&mgr));
+        let gone: Vec<i64> = (rows.iter())
+            .filter(|(id, _, at)| *at < 3 && id % 5 == 0)
+            .map(|(id, ..)| *id)
+            .collect();
+        table.delete_by_row_ids(&gone).unwrap();
+        mgr.commit_pending_tombstones(table.txn_id(), 0);
+        for key in 0..5 {
+            for at in (0..=410).step_by(5) {
+                let asks = KeyPast {
+                    key: (0, key),
+                    past: (1, time(at)),
+                    began: 2,
+                };
+                let found = table.first_row_past(&asks, None, Deadline::NONE).unwrap();
+                let want = (rows.iter())
+                    .find(|(id, held, _)| *held == key && id * 10 > at && !gone.contains(id))
+                    .map(|(id, held, _)| (*id, row(*id, *held)));
+                let begun = |(id, _): &(i64, Row)| id * 10 - 45 <= at;
+                let (found, want) = (found.filter(begun), want.filter(begun));
+                assert_eq!(found, want, "case {case}: key {key} past {at}");
+            }
+        }
+    }
+}
+
+/// A key history's table, and its key column's side index
+fn history() -> (Schema, SideIndexDef) {
+    use super::super::side_index::{Component, Domain, KeyKind};
+    let schema = SchemaBuilder::new("h")
+        .column("key", DataType::Integer, false, false)
+        .column("ended", DataType::Timestamp, false, false)
+        .column("began", DataType::Timestamp, false, false)
+        .build();
+    let def = SideIndexDef {
+        identity: 1,
+        components: smallvec::smallvec![Component {
+            column: 0,
+            domain: Domain::Integer
+        }],
+        kind: KeyKind::OrderedI64,
+        index_type: crate::core::IndexType::BTree,
+    };
+    (schema, def)
+}
+
+/// Registers a volume of `(id, key, began, ended)` rows read back from its
+/// file, with the side file of `history`
+fn add_history(
+    mgr: &SegmentManager,
+    dir: &Path,
+    segment_id: u64,
+    rows: &[(i64, i64, i64, i64)],
+) -> Arc<FrozenVolume> {
+    use super::super::io::{read_volume_from_disk, write_volume_to_disk};
+    use super::super::secondary::build_side_for;
+    use super::super::side_index::schema_entries;
+
+    let (schema, def) = history();
+    let time = chrono::DateTime::from_timestamp_nanos;
+    let mut builder = VolumeBuilder::with_capacity(&schema, rows.len());
+    for &(id, key, began, ended) in rows {
+        builder.add_row(
+            id,
+            &Row::from_values(vec![
+                Value::Integer(key),
+                Value::Timestamp(time(ended)),
+                Value::Timestamp(time(began)),
+            ]),
+        );
+    }
+    let volume = builder.finish().unwrap();
+    let file_path = write_volume_to_disk(dir, "h", segment_id, &volume).unwrap();
+    let targets = schema_entries(std::slice::from_ref(&def));
+    let side = build_side_for(&volume, &file_path, segment_id, &targets)
+        .unwrap()
+        .unwrap();
+    let volume = Arc::new(read_volume_from_disk(&file_path).unwrap());
+    let meta = SegmentMeta {
+        segment_id,
+        file_path,
+        row_count: rows.len(),
+        min_row_id: rows[0].0,
+        max_row_id: rows[rows.len() - 1].0,
+        schema_version: 0,
+        creation_lsn: 0,
+        seal_seq: 0,
+    };
+    mgr.register_segment(segment_id, Arc::clone(&volume), meta, None)
+        .unwrap();
+    mgr.attach_side(segment_id, side).unwrap();
+    volume
+}
+
+#[test]
+fn a_future_history_version_bounds_an_overlapping_volume_without_answering() {
+    let _serial = SERIAL.lock();
+    let (schema, def) = history();
+    let time = chrono::DateTime::from_timestamp_nanos;
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(SegmentManager::new("h", None));
+    let first = add_history(&mgr, dir.path(), 1, &[(1, 1, 0, 100), (8, 2, 30, 40)]);
+    assert!(!first.is_sorted(1));
+    assert!(first.columns.resident(1).is_none());
+    add_history(&mgr, dir.path(), 2, &[(4, 2, 10, 20), (9, 3, 20, 90)]);
+    for side in [Some(def), None] {
+        let indexed = side.is_some();
+        let mut hot = MockHotTable::new(schema.clone(), Vec::new());
+        hot.side = side;
+        let table = SegmentedTable::new(Box::new(hot), Arc::clone(&mgr));
+        for (at, expected) in [(5, None), (15, Some(4)), (25, None)] {
+            let asks = KeyPast {
+                key: (0, 2),
+                past: (1, time(at)),
+                began: 2,
+            };
+            #[cfg(feature = "test-failpoints")]
+            if !indexed && at == 5 {
+                crate::storage::failpoints::volume::fail_group_decode(Some((1, 0)));
+            }
+            let found = table.first_row_past(&asks, None, Deadline::NONE);
+            #[cfg(feature = "test-failpoints")]
+            crate::storage::failpoints::volume::fail_group_decode(None);
+            assert_eq!(
+                found.unwrap().map(|(id, _)| id),
+                expected,
+                "past {at}, indexed {indexed}"
+            );
+        }
+    }
+}
+
+/// Past the time a volume is read only for a row id that can leave out a
+/// later one: with no later volume, or none whose times and keys the read
+/// reaches, it ends there
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_history_read_ends_at_its_time_when_no_later_volume_may_hold_the_key() {
+    use super::super::column::ROW_GROUP_SIZE;
+    use crate::storage::failpoints::volume::{fail_group_decode, thread_index_reads};
+
+    let _serial = SERIAL.lock();
+    let (schema, def) = history();
+    let last = ROW_GROUP_SIZE as i64 + 1;
+    // Only the first row began by the time, and the key is in the second group
+    let rows: Vec<_> = (1..=last)
+        .map(|id| (id, 1 + i64::from(id == last), id - 1, id))
+        .collect();
+    let began_later = [(last + 1, 2, last, last + 1)];
+    let ended_before = [(last + 1, 2, -2, -1)];
+    let other_keys = [(last + 1, 3, 0, last + 1)];
+    let may_hold = [(last + 1, 1, 0, last), (last + 2, 3, last, last + 1)];
+    let later: [(&[_], bool); 5] = [
+        (&[], false),
+        (&began_later, false),
+        (&ended_before, false),
+        (&other_keys, false),
+        (&may_hold, true),
+    ];
+    let mut wrong = Vec::new();
+    for (later, reads_on) in later {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(SegmentManager::new("h", None));
+        add_history(&mgr, dir.path(), 1, &rows);
+        if !later.is_empty() {
+            add_history(&mgr, dir.path(), 2, later);
+        }
+        for side in [Some(def.clone()), None] {
+            let indexed = side.is_some();
+            let mut hot = MockHotTable::new(schema.clone(), Vec::new());
+            hot.side = side;
+            let table = SegmentedTable::new(Box::new(hot), Arc::clone(&mgr));
+            let asks = KeyPast {
+                key: (0, 2),
+                past: (1, chrono::DateTime::from_timestamp_nanos(0)),
+                began: 2,
+            };
+            let windows = thread_index_reads()["windows"];
+            fail_group_decode((!indexed).then_some((0, 1)));
+            let found = table.first_row_past(&asks, None, Deadline::NONE);
+            fail_group_decode(None);
+            let windows = thread_index_reads()["windows"] - windows;
+            // Without its side file the read meets the broken group, or none
+            let as_expected = match found {
+                Ok(None) => windows == u64::from(reads_on) && (indexed || !reads_on),
+                Ok(Some(_)) => false,
+                Err(ref error) => {
+                    !indexed && reads_on && error.to_string().contains("damaged group block")
+                }
+            };
+            if !as_expected {
+                let found = found.map(|found| found.map(|(id, _)| id));
+                wrong.push(format!(
+                    "later {later:?}, indexed {indexed}: {found:?}, {windows} windows"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A walk past its time asks the later volumes once, however many of its
+/// row groups are left, not at all with none left, and stops at its deadline
+/// while it asks
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_history_read_asks_the_later_volumes_once_and_by_its_deadline() {
+    use super::super::column::ROW_GROUP_SIZE;
+    use crate::common::failpoints::{an_hour_away, keep_deadlines, pass_deadline_after_here};
+    use crate::storage::failpoints::volume::take_later_volumes_asked;
+
+    let _serial = SERIAL.lock();
+    let _guard = crate::storage::failpoints::guard();
+    let (schema, _) = history();
+    let last = 3 * ROW_GROUP_SIZE as i64 + 2;
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(SegmentManager::new("h", None));
+    // Only the first row began by time 0, and the key is in the fourth group,
+    // in the row before the last
+    let rows: Vec<_> = (1..=last)
+        .map(|id| (id, 1 + i64::from(id == last - 1), id - 1, id))
+        .collect();
+    add_history(&mgr, dir.path(), 1, &rows);
+    // Five volumes that ended before the time, then one that may hold the key
+    for n in 1..=5 {
+        add_history(&mgr, dir.path(), 1 + n as u64, &[(last + n, 2, -2, -1)]);
+    }
+    let may_hold = [(last + 6, 1, 0, last), (last + 7, 3, last, last + 1)];
+    add_history(&mgr, dir.path(), 7, &may_hold);
+    let table = SegmentedTable::new(Box::new(MockHotTable::new(schema, Vec::new())), mgr);
+    let read = |at, deadline| {
+        let asks = KeyPast {
+            key: (0, 2),
+            past: (1, chrono::DateTime::from_timestamp_nanos(at)),
+            began: 2,
+        };
+        take_later_volumes_asked();
+        let found = table.first_row_past(&asks, None, deadline);
+        (
+            found.map(|found| found.is_none()),
+            take_later_volumes_asked(),
+        )
+    };
+    let (found, asked) = read(0, Deadline::NONE);
+    assert_eq!((found.unwrap(), asked), (true, 6));
+    let (found, asked) = read(last - 1, Deadline::NONE);
+    assert_eq!((found.unwrap(), asked), (true, 0), "no row past the time");
+    // One charge for the hot rows and one for the row at the time, then one
+    // for each volume asked
+    for charges in 0..=7 {
+        pass_deadline_after_here(DeadlineSite::StorageRead, charges);
+        let (found, asked) = read(0, an_hour_away());
+        assert!(matches!(found, Err(crate::core::Error::QueryCancelled)));
+        assert_eq!(asked, charges.saturating_sub(2), "{charges} charges");
+    }
+    keep_deadlines();
+}
+
+/// Of volumes one after another, only the one with the first row past the
+/// time is asked for it, and none before every row began
+#[test]
+fn the_first_row_past_a_time_is_asked_of_one_volume() {
+    use crate::storage::failpoints::volume::take_key_versions_asked;
+    let schema = SchemaBuilder::new("h")
+        .column("id", DataType::Integer, false, false)
+        .column("ended", DataType::Timestamp, false, false)
+        .column("began", DataType::Timestamp, false, false)
+        .build();
+    let time = chrono::DateTime::from_timestamp_nanos;
+    let mgr = Arc::new(SegmentManager::new("h", None));
+    for place in 0..4 {
+        let mut builder = VolumeBuilder::with_capacity(&schema, 5);
+        let ids = place * 5 + 1..place * 5 + 6;
+        for id in ids.clone() {
+            // The last is another key's, there from the start
+            let (key, began) = match id % 5 {
+                0 => (2, 3),
+                _ => (1, id * 10 - 9),
+            };
+            let times = [id * 10, began].map(|at| Value::Timestamp(time(at)));
+            let [ended, began] = times;
+            builder.add_row(
+                id,
+                &Row::from_values(vec![Value::Integer(key), ended, began]),
+            );
+        }
+        let meta = SegmentMeta {
+            segment_id: place as u64 + 1,
+            file_path: PathBuf::from("h.vol"),
+            row_count: 5,
+            min_row_id: ids.start,
+            max_row_id: ids.end - 1,
+            schema_version: 0,
+            creation_lsn: 0,
+            seal_seq: 0,
+        };
+        let volume = Arc::new(builder.finish().unwrap());
+        mgr.register_segment(place as u64 + 1, volume, meta, None)
+            .unwrap();
+    }
+    let hot = MockHotTable::new(schema.clone(), Vec::new());
+    let table = SegmentedTable::new(Box::new(hot), Arc::clone(&mgr));
+    for (at, id, asked) in [
+        (0, None, 0),
+        (5, Some(1), 1),
+        (75, Some(8), 1),
+        (200, None, 0),
+    ] {
+        let asks = KeyPast {
+            key: (0, 1),
+            past: (1, time(at)),
+            began: 2,
+        };
+        take_key_versions_asked();
+        let found = table.first_row_past(&asks, None, Deadline::NONE).unwrap();
+        assert_eq!(found.map(|(id, _)| id), id, "past {at}");
+        assert_eq!(take_key_versions_asked(), asked, "past {at}");
+    }
 }
 
 #[test]

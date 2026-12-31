@@ -84,6 +84,8 @@ mod versioning_as_of_test;
 #[cfg(feature = "test-failpoints")]
 mod versioning_ddl_test;
 #[cfg(feature = "test-failpoints")]
+mod versioning_key_test;
+#[cfg(feature = "test-failpoints")]
 mod versioning_replay_test;
 mod volume_checkpoint_test;
 mod volume_format_test;

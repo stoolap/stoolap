@@ -29,6 +29,7 @@
 mod aggregates;
 mod column_aggregates;
 mod estimate;
+mod first_past;
 mod grouped;
 mod indexes;
 mod lookup;
@@ -82,7 +83,7 @@ use crate::storage::mvcc::version_store::{
     AggregateCall, AggregateInput, AggregateOp, ExpressionCalls, GroupBy, LayoutToken, PlainCalls,
     RowCalls, EVERY_WRITE,
 };
-use crate::storage::traits::table::{NewKey, ScanAccess};
+use crate::storage::traits::table::{KeyPast, NewKey, ScanAccess};
 use crate::storage::traits::{
     row_setter, CapturedGroups, ColdChange, FoundVersions, Index, IndexJudge, InsertCheck,
     PlannedUpdate, QueryResult, RowSetter, Scanner, SetRow, Table, VersionMark,

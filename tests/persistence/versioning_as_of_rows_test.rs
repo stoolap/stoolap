@@ -350,7 +350,8 @@ fn both_tables_are_read_by_the_indexes_they_have() {
     let cases: [(&str, &[&str]); 4] = [
         // The current row, by its key alone
         ("id = 7", &[]),
-        ("id = 8", &["Index history_t_id (id =)"]),
+        // Its old image too, the one row asked of the history
+        ("id = 8", &[]),
         ("k = 8", &["Index by_k (k =)", "Seq"]),
         ("s = 's' LIMIT 1", &["Seq", "Seq"]),
     ];
