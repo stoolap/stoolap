@@ -21,7 +21,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use stoolap::Database;
 
-// A test below fails the log process-wide, so every test here takes turns
+// The number of indexes filled from cold rows is process-wide
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> MutexGuard<'static, ()> {
@@ -251,7 +251,6 @@ fn a_renamed_vector_index_keeps_its_graph_over_sealed_rows() {
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_rename_the_log_refused_keeps_the_index_bindings() {
-    use std::sync::atomic::Ordering;
     let _serial = serial();
     let _guard = stoolap::test_failpoints::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
@@ -264,9 +263,9 @@ fn a_rename_the_log_refused_keeps_the_index_bindings() {
     let identities =
         |db: &Database| ["ia", "iu"].map(|index| db.engine().index_identity("t", index));
     let before = identities(&db);
-    stoolap::test_failpoints::WAL_WRITE_FAIL.store(true, Ordering::Release);
+    stoolap::test_failpoints::fail_wal_writes_here(true);
     let renamed = db.execute("ALTER TABLE t RENAME COLUMN a TO b", ());
-    stoolap::test_failpoints::WAL_WRITE_FAIL.store(false, Ordering::Release);
+    stoolap::test_failpoints::fail_wal_writes_here(false);
     assert!(renamed.is_err());
     let unchanged = |db: &Database, stage: &str| {
         assert_eq!(

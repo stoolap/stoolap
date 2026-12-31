@@ -93,10 +93,14 @@ fn the_first_line_names_the_build() {
         "heap-profile",
         #[cfg(feature = "test-failpoints")]
         "test-failpoints",
+        #[cfg(feature = "test-filedb")]
+        "test-filedb",
     ];
-    let features = serde_json::to_string(features).unwrap();
     let expected = format!(
-        r#"{{"stoolap":"{VERSION}","commit":"{GIT_COMMIT}","build":"{kind}","features":{features},"dsn":"memory://"}}"#
+        r#"{{"stoolap":{},"commit":{},"build":"{kind}","features":{},"dsn":"memory://"}}"#,
+        serde_json::to_string(VERSION).unwrap(),
+        serde_json::to_string(GIT_COMMIT).unwrap(),
+        serde_json::to_string(features).unwrap(),
     );
     assert_eq!(out.lines().next().unwrap(), expected);
 }

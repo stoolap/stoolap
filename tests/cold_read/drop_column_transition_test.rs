@@ -52,8 +52,7 @@ fn file_dsn(dir: &tempfile::TempDir, options: &str) -> String {
 
 const REPLAY: &str = "?checkpoint_on_close=off&checkpoint_interval=0";
 
-/// A test below fails the log process-wide, and the side file build ledger
-/// a backfill waits on is process-wide too, so every test here takes turns
+/// The side file build ledger a backfill waits on is process-wide
 #[cfg(feature = "test-failpoints")]
 fn serial() -> stoolap::test_failpoints::FailpointGuard {
     stoolap::test_failpoints::FailpointGuard::new()
@@ -576,7 +575,6 @@ fn a_side_file_built_after_a_drop_survives_its_replay() {
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_drop_the_log_refuses_changes_nothing() {
-    use std::sync::atomic::Ordering;
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let dsn = file_dsn(
@@ -588,9 +586,9 @@ fn a_drop_the_log_refuses_changes_nothing() {
     let identities =
         |db: &Database| ["ia", "iu", "ixa"].map(|i| db.engine().index_identity("t", i));
     let before = identities(&db);
-    stoolap::test_failpoints::WAL_WRITE_FAIL.store(true, Ordering::Release);
+    stoolap::test_failpoints::fail_wal_writes_here(true);
     let dropped = db.execute("ALTER TABLE t DROP COLUMN x", ());
-    stoolap::test_failpoints::WAL_WRITE_FAIL.store(false, Ordering::Release);
+    stoolap::test_failpoints::fail_wal_writes_here(false);
     assert!(dropped.is_err());
     let unchanged = |db: &Database, stage: &str| {
         assert_eq!(

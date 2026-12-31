@@ -43,6 +43,20 @@ pub static SNAPSHOT_RENAMES_BEFORE_FAIL: std::sync::atomic::AtomicUsize =
 /// A table manifest's write fails.
 pub static MANIFEST_WRITE_FAIL: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    static MANIFEST_WRITE_FAIL_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Fail manifest writes on the calling thread alone until cleared.
+pub fn fail_manifest_writes_here(fail: bool) {
+    MANIFEST_WRITE_FAIL_HERE.set(fail);
+}
+
+#[cfg(feature = "test-failpoints")]
+pub(crate) fn manifest_write_fails() -> bool {
+    MANIFEST_WRITE_FAIL_HERE.get() || MANIFEST_WRITE_FAIL.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The n-th volume a column type change reads fails to read; zero leaves
 /// the reads alone
 pub static RETYPE_READS_BEFORE_FAIL: std::sync::atomic::AtomicUsize =
@@ -2089,6 +2103,7 @@ pub(super) fn reset() {
     SNAPSHOT_RENAMES_BEFORE_FAIL.store(0, Release);
     RESTORE_LOADS_BEFORE_FAIL.store(0, Release);
     MANIFEST_WRITE_FAIL.store(false, Release);
+    fail_manifest_writes_here(false);
     RETYPE_READS_BEFORE_FAIL.store(0, Release);
     SEAL_REGISTRATION_STALE_ROUNDS.store(0, Release);
     VOLUME_LOAD_REQUESTS.with(|n| n.set(0));
