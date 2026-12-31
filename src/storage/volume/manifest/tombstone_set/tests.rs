@@ -226,6 +226,26 @@ fn a_removal_of_any_share_keeps_the_rest_shared_or_alone() {
 }
 
 #[test]
+fn a_removal_from_a_table_grown_for_many_more_does_not_sweep_it() {
+    let swept = || SWEPT_WORDS.with(std::cell::Cell::get);
+    // One of two, more than a quarter, and all: each few against the table's words
+    for (left, gone) in [(2, 1), (1_000, 300), (100, 100)] {
+        let mut now = holding(0..100_000);
+        let table = Arc::as_ptr(table_of(&now));
+        let words = table_of(&now).control.len();
+        let before = swept();
+        assert!(remove(&mut now, left..100_000));
+        assert_eq!(swept() - before, words, "most of a full table is swept");
+        assert_eq!(Arc::as_ptr(table_of(&now)), table, "in place");
+
+        let before = swept();
+        assert!(remove(&mut now, (0..gone).chain([0])));
+        assert_eq!(swept() - before, 0, "{gone} of {left}");
+        assert_holds(&now, gone..left, &[0, gone - 1, left]);
+    }
+}
+
+#[test]
 fn a_removal_by_sequence_leaves_the_newer_ones() {
     // Few of them, and most
     for named in [100, 5_000] {

@@ -30,6 +30,8 @@ const LOWS: u64 = 0x0101_0101_0101_0101;
 const HIGHS: u64 = 0x8080_8080_8080_8080;
 /// Entries of a chunk; a table with room for fewer has one chunk of its size
 const CHUNK: usize = 2048;
+/// Control words a sweep empties in about the time it takes for an entry
+const WORDS_PER_ENTRY: usize = 32;
 /// A removal of at least one entry in so many fills the index anew
 const SWEPT_FROM: usize = 4;
 
@@ -360,6 +362,8 @@ impl Table {
     /// Takes every entry of row id `doomed` out of the first `len`, the rest
     /// staying in their order, and fills the index anew
     fn sweep(&mut self, len: usize, doomed: i64) {
+        #[cfg(test)]
+        SWEPT_WORDS.with(|words| words.set(words.get() + self.control.len()));
         for word in &mut self.control {
             *word.get_mut() = HIGHS;
         }
@@ -650,7 +654,6 @@ impl Tombstones {
         named: impl ExactSizeIterator<Item = (i64, Option<u64>)>,
     ) -> bool {
         let before = self.set.len();
-        let few = named.len() < before / SWEPT_FROM;
         let Some(table) = self.alone() else {
             let found = named.filter_map(|(id, seq)| {
                 let (position, entry) = self.set.find(id)?;
@@ -660,6 +663,8 @@ impl Tombstones {
             let found = found.collect();
             return self.remove_at(found);
         };
+        let swept = before + table.control.len() / WORDS_PER_ENTRY;
+        let few = named.len() < swept / SWEPT_FROM;
         // The first row id to be swept marks the entries that go: none that stays has it
         let (mut len, mut doomed) = (before, None);
         for (id, seq) in named {
@@ -684,15 +689,18 @@ impl Tombstones {
                 entry.id.store(*doomed.get_or_insert(id), Relaxed);
             }
         }
+        if len == before {
+            return false;
+        }
+        if len == 0 {
+            self.clear();
+            return true;
+        }
         if let Some(doomed) = doomed {
-            if len == 0 {
-                self.clear();
-                return true;
-            }
             table.sweep(before, doomed);
         }
         self.set.bound = len;
-        len < before
+        true
     }
 
     /// Leaves the shared table to its readers for a new one without the
@@ -723,6 +731,12 @@ enum Rebuild {
 fn count_rebuild(_cause: Rebuild) {
     #[cfg(any(test, feature = "test-failpoints"))]
     crate::storage::failpoints::volume::TOMBSTONE_REBUILDS[_cause as usize].fetch_add(1, Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Control words the sweeps on this thread wrote
+    static SWEPT_WORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
