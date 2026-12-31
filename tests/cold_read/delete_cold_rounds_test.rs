@@ -37,7 +37,7 @@ use stoolap::Database;
 
 const WATCHDOG: Duration = Duration::from_secs(10);
 
-fn open(dir: &Path) -> Database {
+pub(super) fn open(dir: &Path) -> Database {
     open_with(dir, "")
 }
 
@@ -90,7 +90,7 @@ fn file_reads() -> (usize, usize) {
     (volumes.0 + blocks.0, volumes.1 + blocks.1)
 }
 
-fn delta(after: (usize, usize), before: (usize, usize)) -> (usize, usize) {
+pub(super) fn delta(after: (usize, usize), before: (usize, usize)) -> (usize, usize) {
     (after.0 - before.0, after.1 - before.1)
 }
 
@@ -335,7 +335,7 @@ fn a_row_another_transaction_deleted_and_collected_while_prepared_is_a_write_con
 /// From another thread: deletes the row and commits, collects its hot version
 /// and compacts; whether all of it was done, the tombstone was applied and
 /// the volumes without the row were published
-fn delete_and_compact_away_apart(db: &Database, id: i64) -> bool {
+pub(super) fn delete_and_compact_away_apart(db: &Database, id: i64) -> bool {
     let db = db.clone();
     on_thread(move || {
         db.execute("DELETE FROM t WHERE id = $1", (id,)).unwrap();
@@ -836,18 +836,18 @@ fn a_volume_retired_after_the_round_stood_is_let_go_outside_the_fence() {
     );
 }
 
-/// Compacts row 3 away once the round of `sql` stood, so its claims look for
-/// their rows in the new volumes, and row 4 while they look, which retires
-/// those; the rows changed, whether both compactions were done, and the
-/// volume files `sql` let go last as (outside, under) the seal fence
-fn run_with_two_compactions(sql: &str) -> (i64, bool, (usize, usize)) {
-    let _guard = FailpointGuard::new();
-    let dir = tempfile::tempdir().unwrap();
-    let db = open(dir.path());
-    seal_rows(&db, &[(1, 10), (2, 20), (4, 40)]);
-    seal_rows(&db, &[(3, 30)]);
+/// Seals rows 1 to 40 so that row 3, then row 4, can be compacted away
+pub(super) fn seal_for_two_compactions(db: &Database) {
+    seal_rows(db, &[(1, 10), (2, 20), (4, 40)]);
+    seal_rows(db, &[(3, 30)]);
     // Too large to join the others, yet with it one of them is not alone
-    seal_rows(&db, &(5..=40).map(|id| (id, 50)).collect::<Vec<_>>());
+    seal_rows(db, &(5..=40).map(|id| (id, 50)).collect::<Vec<_>>());
+}
+
+/// Compacts row 3 away once this thread's next write round stood, so its
+/// claims look for their rows in the new volumes, and row 4 while they look,
+/// which retires those; tells whether both compactions were done
+pub(super) fn compact_twice_after_the_round(db: &Database) -> Rc<Cell<bool>> {
     let other = db.clone();
     let done = Rc::new(Cell::new(false));
     let slot = Rc::clone(&done);
@@ -857,6 +857,18 @@ fn run_with_two_compactions(sql: &str) -> (i64, bool, (usize, usize)) {
             slot.set(first && delete_and_compact_away_apart(&other, 4));
         });
     });
+    done
+}
+
+/// Runs `sql` with `compact_twice_after_the_round`: the rows changed, whether
+/// both compactions were done, and the volume files `sql` let go last as
+/// (outside, under) the seal fence
+fn run_with_two_compactions(sql: &str) -> (i64, bool, (usize, usize)) {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    seal_for_two_compactions(&db);
+    let done = compact_twice_after_the_round(&db);
     let files = volume_file_drops_by_fence();
     let changed = db.execute(sql, ()).unwrap();
     let files = delta(volume_file_drops_by_fence(), files);

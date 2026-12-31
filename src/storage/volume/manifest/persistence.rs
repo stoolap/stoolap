@@ -576,9 +576,9 @@ impl SegmentManager {
     )> {
         // Taken under the locks; a path is resolved after them, since
         // `file_of` takes the reload lock, which is taken before them
-        let listed: Vec<_> = {
-            let manifest = self.manifest.read();
-            let segments = self.segments.read();
+        let room = MapRoom::make();
+        let manifest = self.manifest.read();
+        let listed: Vec<_> = self.with_map(room, |segments| {
             manifest
                 .segments
                 .iter()
@@ -591,7 +591,8 @@ impl SegmentManager {
                     Some((meta.segment_id, file, recorded))
                 })
                 .collect()
-        };
+        });
+        drop(manifest);
         listed
             .into_iter()
             .filter_map(|(segment_id, file, recorded)| {
@@ -700,7 +701,7 @@ impl SegmentManager {
         if self.retired.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(());
         }
-        let loaded = Arc::clone(&*self.segments.read());
+        let loaded = self.map(MapRoom::make());
         let (manifest, tombstones) = {
             let mut manifest = self.manifest.write();
             // A segment's identity is recorded once, from the volume first

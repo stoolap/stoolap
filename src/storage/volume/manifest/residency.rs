@@ -43,9 +43,10 @@ impl SegmentManager {
     /// prevent eviction of column data.
     pub fn get_segments_ordered_meta(&self) -> Vec<Arc<FrozenVolume>> {
         let (seg_ids, segments) = {
+            let room = MapRoom::make();
             let manifest = self.manifest.read();
             let seg_ids: Vec<u64> = manifest.segments.iter().map(|m| m.segment_id).collect();
-            let segments = Arc::clone(&*self.segments.read());
+            let segments = self.map(room);
             (seg_ids, segments)
         };
         seg_ids
@@ -100,9 +101,10 @@ impl SegmentManager {
     /// Build the raw newest-first volume list from manifest + segments.
     fn build_volumes_newest_first(&self) -> Vec<(u64, ColdSegment)> {
         let (seg_ids, segs) = {
+            let room = MapRoom::make();
             let manifest = self.manifest.read();
             let seg_ids: Vec<u64> = manifest.segments.iter().map(|m| m.segment_id).collect();
-            let segs = Arc::clone(&*self.segments.read());
+            let segs = self.map(room);
             (seg_ids, segs)
         };
         seg_ids
@@ -119,9 +121,10 @@ impl SegmentManager {
     /// by the scanner constructor or explicit per-volume mark_accessed.
     pub fn get_volumes_newest_first_lazy(&self) -> Arc<Vec<(u64, ColdSegment)>> {
         let (seg_ids, segs) = {
+            let room = MapRoom::make();
             let manifest = self.manifest.read();
             let seg_ids: Vec<u64> = manifest.segments.iter().map(|m| m.segment_id).collect();
-            let segs = Arc::clone(&*self.segments.read());
+            let segs = self.map(room);
             (seg_ids, segs)
         };
         let mut result: Vec<(u64, ColdSegment)> = seg_ids
@@ -317,8 +320,7 @@ impl SegmentManager {
         // volume that ensure_columns' has_cold check just missed.
         let _reload_guard = self.reloading.lock();
 
-        let warming: Vec<_> = {
-            let segments = self.segments.read();
+        let warming: Vec<_> = self.with_map(MapRoom::make(), |segments| {
             targets
                 .iter()
                 .filter_map(|&(id, hot, _, idle_blooms)| {
@@ -326,7 +328,7 @@ impl SegmentManager {
                     hot.then(|| (id, Arc::clone(&cs.volume), cs.file.clone(), idle_blooms))
                 })
                 .collect()
-        };
+        });
         let warmed: Vec<_> = warming
             .into_iter()
             .filter_map(|(id, old, file, idle_blooms)| {
@@ -433,14 +435,14 @@ impl SegmentManager {
     /// protection should mark the specific volumes they use.
     pub fn segments_snapshot(&self) -> crate::core::Result<Arc<KeyMap<u64, ColdSegment>>> {
         self.ensure_columns();
-        let segs = Arc::clone(&*self.segments.read());
+        let segs = self.map(MapRoom::make());
         if !segs.values().any(|cs| cs.volume.is_cold()) {
             return Ok(segs);
         }
         // Race with eviction: retry once, then fail closed. Filtering the
         // cold segments out would hand callers a silently smaller table.
         self.ensure_columns();
-        let segs = Arc::clone(&*self.segments.read());
+        let segs = self.map(MapRoom::make());
         let cold: Vec<u64> = segs
             .iter()
             .filter(|(_, cs)| cs.volume.is_cold())
@@ -462,7 +464,7 @@ impl SegmentManager {
     /// Raw CoW snapshot without ensure_columns. Callers that only need
     /// metadata (row_ids, zone maps) use this to avoid reloading cold volumes.
     pub fn segments_raw(&self) -> Arc<KeyMap<u64, ColdSegment>> {
-        Arc::clone(&*self.segments.read())
+        self.map(MapRoom::make())
     }
 
     /// Whether the live segment map is still `segs`, as a snapshot took it:
@@ -474,16 +476,15 @@ impl SegmentManager {
     /// The smallest of `ids` that no registered volume holds with authority,
     /// whatever its tombstones. It reads no file and sorts nothing: a volume
     /// whose order is not decided and not ascending is walked once for them all.
-    /// The map it looks in goes to `looked`: the last holder of a retired volume
-    /// removes its file, which the caller may not do where it stands
+    /// The look is charged to `by`
     pub(crate) fn first_in_no_volume(
         &self,
         ids: impl ExactSizeIterator<Item = i64>,
-        looked: &LookedMaps,
+        by: (Deadline, DeadlineSite),
     ) -> crate::core::Result<Option<i64>> {
-        match looked.by.0.is_none() {
-            true => self.first_missing::<false>(ids, looked),
-            false => self.first_missing::<true>(ids, looked),
+        match by.0.is_none() {
+            true => self.first_missing::<false>(ids, by),
+            false => self.first_missing::<true>(ids, by),
         }
     }
 
@@ -493,9 +494,8 @@ impl SegmentManager {
     fn first_missing<const TIMED: bool>(
         &self,
         mut ids: impl ExactSizeIterator<Item = i64>,
-        looked: &LookedMaps,
+        (deadline, site): (Deadline, DeadlineSite),
     ) -> crate::core::Result<Option<i64>> {
-        let (deadline, site) = looked.by;
         let pay = |units: usize| match TIMED {
             true => deadline.charge(site, units),
             false => Ok(()),
@@ -513,13 +513,14 @@ impl SegmentManager {
         // The manifest's lock is never held while room for its volumes is made
         let mut meeting = smallvec::SmallVec::<[u64; 16]>::new();
         let (listed, segments) = loop {
+            let room = MapRoom::make();
             let manifest = self.manifest.read();
             let listed = manifest.segments.len();
             if listed <= meeting.capacity() {
                 let meets = |m: &&SegmentMeta| m.min_row_id <= to && from <= m.max_row_id;
                 let volumes = manifest.segments.iter().filter(meets);
                 meeting.extend(volumes.map(|m| m.segment_id));
-                break (listed, looked.keep(Arc::clone(&*self.segments.read())));
+                break (listed, self.map(room));
             }
             drop(manifest);
             meeting.reserve_exact(listed);
@@ -639,11 +640,9 @@ impl SegmentManager {
         match pinned {
             Some(handle) => handle.load(),
             None => {
-                let owner = self
-                    .segments
-                    .read()
-                    .get(&seg_id)
-                    .and_then(|cs| cs.file.clone());
+                let owner = self.with_map(MapRoom::make(), |segs| {
+                    segs.get(&seg_id).and_then(|cs| cs.file.clone())
+                });
                 if let Some(owner) = owner {
                     return owner.load();
                 }
@@ -702,15 +701,14 @@ impl SegmentManager {
             Gone,
         }
         let look = |this: &Self| -> Stands {
-            let segs = this.segments.read();
-            match segs.get(&seg_id) {
+            this.with_map(MapRoom::make(), |segs| match segs.get(&seg_id) {
                 None => Stands::Gone,
                 Some(cs) if !cs.volume.is_cold() => {
                     cs.volume.mark_accessed();
                     Stands::Loaded(Arc::clone(&cs.volume))
                 }
                 Some(_) => Stands::Cold,
-            }
+            })
         };
 
         // Fast path: already loaded (or another thread just loaded it)

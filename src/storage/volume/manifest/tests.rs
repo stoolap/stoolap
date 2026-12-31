@@ -874,8 +874,35 @@ fn list(mgr: &SegmentManager, segments: impl IntoIterator<Item = (u64, ColdSegme
 /// `first_in_no_volume` as an UPDATE's claims ask it, `LOOKED` from zero
 fn look_for(mgr: &SegmentManager, ids: &[i64], by: Deadline) -> crate::core::Result<Option<i64>> {
     LOOKED.with(|n| n.set((0, 0)));
-    let looked = LookedMaps::charged(by, DeadlineSite::StorageUpdate);
-    mgr.first_in_no_volume(ids.iter().copied(), &looked)
+    mgr.first_in_no_volume(ids.iter().copied(), (by, DeadlineSite::StorageUpdate))
+}
+
+#[test]
+fn a_map_taken_under_a_fence_goes_once_after_the_outermost_is_let_go() {
+    use crate::storage::failpoints::volume::before_kept_maps_go;
+    let outer = Arc::new(SegmentManager::new("t", None));
+    let inner = SegmentManager::new("u", None);
+    // The second time finds the thread's list empty again
+    for _ in 0..2 {
+        let held = outer.acquire_seal_read();
+        let nested = inner.acquire_seal_read();
+        // More than are kept inline, each taken twice
+        let taken = [(); 7].map(|()| {
+            drop(inner.segments_raw());
+            let map = Arc::downgrade(&inner.segments_raw());
+            *inner.segments.write() = Arc::new(KeyMap::default());
+            map
+        });
+        let holders = || taken.each_ref().map(std::sync::Weak::strong_count);
+        drop(nested);
+        assert_eq!(holders(), [1; 7], "the outer fence is still held");
+        let free = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (slot, fence) = (std::rc::Rc::clone(&free), Arc::clone(&outer));
+        before_kept_maps_go(move || slot.set(fence.seal_fence.try_write().is_some()));
+        drop(held);
+        assert!(free.get(), "a map went before the fence was free");
+        assert_eq!(holders(), [0; 7]);
+    }
 }
 
 #[test]

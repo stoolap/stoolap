@@ -35,6 +35,7 @@ use crate::storage::mvcc::version_store::EVERY_WRITE;
 
 use super::{column, row_ids, secondary, writer};
 
+mod fence;
 mod lookup;
 mod persistence;
 mod publication;
@@ -43,6 +44,8 @@ mod tombstone_set;
 mod tombstones;
 mod visibility;
 
+use fence::MapRoom;
+pub use fence::SealRead;
 pub use persistence::{sync_table_directories, table_dir_named, StoredManifest};
 pub use publication::{PreparedRegistration, PreparedReplacement, ReplacementParts};
 pub(crate) use publication::{SealRegistration, SealedEntry};
@@ -213,32 +216,6 @@ fn bits_without(row_count: usize, dead: &[u32]) -> Vec<u64> {
 
 /// One built unique index of a volume: its column set and its entries
 type BuiltUniqueIndex = (Vec<usize>, Arc<Vec<super::writer::UniqueEntry>>);
-
-/// The segment maps a statement's claims looked for their rows in, kept
-/// until the statement let go of the seal fence, and its deadline with the
-/// site a look at them is charged at. An UPDATE looks twice at most, for
-/// the rows it changes and for those it leaves as they are
-pub(crate) struct LookedMaps {
-    maps: [std::cell::OnceCell<Arc<KeyMap<u64, ColdSegment>>>; 2],
-    by: (Deadline, DeadlineSite),
-}
-
-impl LookedMaps {
-    pub(crate) fn charged(deadline: Deadline, site: DeadlineSite) -> Self {
-        Self {
-            maps: Default::default(),
-            by: (deadline, site),
-        }
-    }
-
-    /// Keeps `map` without an allocation, for a caller under a lock
-    fn keep(&self, map: Arc<KeyMap<u64, ColdSegment>>) -> &KeyMap<u64, ColdSegment> {
-        let [first, second] = &self.maps;
-        let looked_once = first.get().is_some();
-        debug_assert!(!looked_once || second.get().is_none(), "a third look");
-        (if looked_once { second } else { first }).get_or_init(|| map)
-    }
-}
 
 /// Gives `into` every unique index `from` has built that `into` has not,
 /// sharing the entries; the guards are never held together
@@ -700,22 +677,6 @@ impl StatementSnapshot {
     /// Every volume the statement read, for `SegmentManager::publish_loaded`
     pub(crate) fn take_loaded(&self) -> Vec<LoadedVolume> {
         std::mem::take(&mut self.loads.borrow_mut().loaded)
-    }
-}
-
-/// The read side of the seal fence; a test build counts how deep the
-/// current thread holds it
-pub struct SealRead<'a> {
-    _guard: parking_lot::RwLockReadGuard<'a, ()>,
-    /// A read under the fence asks its filter, an UPDATE its setter
-    _held: crate::storage::held::HeldLock,
-}
-
-impl Drop for SealRead<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        #[cfg(any(test, feature = "test-failpoints"))]
-        crate::storage::failpoints::volume::seal_fence_left();
     }
 }
 
@@ -1190,22 +1151,22 @@ impl SegmentManager {
     /// Segment order, segment map and tombstones of one moment, cold volumes
     /// left cold: a statement reads a cold one through `StatementSnapshot::volume`
     pub fn statement_snapshot(&self) -> StatementSnapshot {
+        let room = MapRoom::make();
         let manifest = self.manifest.read();
         let mut seg_ids_newest_first: Vec<u64> =
             manifest.segments.iter().map(|m| m.segment_id).collect();
         seg_ids_newest_first.reverse();
         // The flag is written with the map under the write guard, so read
         // under one read guard it describes this map
-        let (segs, has_cold) = {
-            let segments = self.segments.read();
-            let segs = Arc::clone(&*segments);
+        let (segs, has_cold) = self.with_map(room, |segments| {
+            let segs = Arc::clone(segments);
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::storage::failpoints::volume::cold_map_captured();
             (
                 segs,
                 self.has_cold.load(std::sync::atomic::Ordering::Relaxed),
             )
-        };
+        });
         let tombstones = self.tombstones.read().snapshot();
         drop(manifest);
         #[cfg(any(test, feature = "test-failpoints"))]
@@ -1256,6 +1217,7 @@ impl SegmentManager {
     /// Capture segment order, visibility, file owners and tombstones together.
     /// Reuses the segment map and tombstone set without loading volume data.
     pub fn cold_snapshot(&self) -> ColdSnapshot {
+        let room = MapRoom::make();
         let manifest = self.manifest.read();
         let seg_ids: smallvec::SmallVec<[u64; 4]> = manifest
             .segments
@@ -1263,7 +1225,7 @@ impl SegmentManager {
             .rev()
             .map(|m| m.segment_id)
             .collect();
-        let segs = Arc::clone(&*self.segments.read());
+        let segs = self.map(room);
         let ts = self.tombstones.read().snapshot();
         drop(manifest);
         ColdSnapshot { seg_ids, segs, ts }
@@ -1273,11 +1235,12 @@ impl SegmentManager {
     /// newest first, for a lookup of one id that skips the volumes it lies
     /// outside of
     pub fn bounded_cold_snapshot(&self) -> BoundedColdSnapshot {
+        let room = MapRoom::make();
         let manifest = self.manifest.read();
         let bounds: Vec<(u64, i64, i64)> = (manifest.segments.iter().rev())
             .map(|m| (m.segment_id, m.min_row_id, m.max_row_id))
             .collect();
-        let segs = Arc::clone(&*self.segments.read());
+        let segs = self.map(room);
         let ts = self.tombstones.read().snapshot();
         drop(manifest);
         (bounds, segs, ts)
@@ -1337,8 +1300,9 @@ impl SegmentManager {
     pub fn hidden_after(&self, rows: &[i64], after: u64) -> bool {
         // The order and the map under the guards; a lookup may read a file
         let (segments, newer) = {
+            let room = MapRoom::make();
             let manifest = self.manifest.read();
-            let segments = Arc::clone(&*self.segments.read());
+            let segments = self.map(room);
             let Some(at) = manifest.segments.iter().position(|m| m.segment_id == after) else {
                 return false;
             };
@@ -1435,10 +1399,9 @@ impl SegmentManager {
         let Some(columns) = self.volume_key(seg_id, key) else {
             return Ok(true);
         };
-        let volume = {
-            let segs = self.segments.read();
+        let volume = self.with_map(MapRoom::make(), |segs| {
             segs.get(&seg_id).map(|cs| Arc::clone(&cs.volume))
-        };
+        });
         let volume = match volume {
             Some(v) if !v.is_cold() => Some(v),
             Some(_) => self.ensure_volume(seg_id)?,
@@ -1458,11 +1421,9 @@ impl SegmentManager {
     /// segments lock, and keep whether they ascend; a segment no longer
     /// registered is in order
     fn decide_row_id_order(&self, seg_id: u64) -> bool {
-        let volume = self
-            .segments
-            .read()
-            .get(&seg_id)
-            .map(|cs| Arc::clone(&cs.volume));
+        let volume = self.with_map(MapRoom::make(), |segs| {
+            segs.get(&seg_id).map(|cs| Arc::clone(&cs.volume))
+        });
         let Some(volume) = volume else {
             return true;
         };
@@ -1570,13 +1531,7 @@ impl SegmentManager {
     /// cold visibility check and hot publication.
     #[inline]
     pub fn acquire_seal_read(&self) -> SealRead<'_> {
-        let guard = self.seal_fence.read();
-        #[cfg(any(test, feature = "test-failpoints"))]
-        crate::storage::failpoints::volume::seal_fence_entered();
-        SealRead {
-            _guard: guard,
-            _held: crate::storage::held::HeldLock::enter(),
-        }
+        SealRead::of(&self.seal_fence)
     }
 
     /// Acquire the exclusive guard for the seal critical section.
@@ -1680,7 +1635,7 @@ impl SegmentManager {
         let tombstones = self.tombstones.read().snapshot();
         #[cfg(feature = "test-failpoints")]
         crate::storage::failpoints::volume::between_count_captures_reached();
-        let segments = Arc::clone(&*self.segments.read());
+        let segments = self.map(MapRoom::make());
         #[cfg(feature = "test-failpoints")]
         crate::storage::failpoints::volume::count_captured();
         if segments.is_empty() {

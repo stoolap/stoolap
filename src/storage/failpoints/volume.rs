@@ -1523,7 +1523,8 @@ pub(crate) fn cold_round_settled() {
 
 thread_local! {
     static COLD_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SEAL_FENCE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MAPS_KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static KEPT_MAPS_LET_GO_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static BLOCK_FILE_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     static VOLUME_FILE_READS_BY_DEPTH: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
@@ -1535,22 +1536,33 @@ pub fn cold_rounds() -> usize {
     COLD_ROUNDS.with(std::cell::Cell::get)
 }
 
-pub(crate) fn seal_fence_entered() {
-    SEAL_FENCE_DEPTH.with(|d| d.set(d.get() + 1));
-}
-
 /// Whether this thread holds the read side of a table's seal fence now
 pub fn under_seal_fence() -> bool {
-    SEAL_FENCE_DEPTH.with(|d| d.get() > 0)
+    crate::storage::held::under_fence()
 }
 
-pub(crate) fn seal_fence_left() {
-    SEAL_FENCE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+/// Segment maps this thread took under a seal fence and kept for its end
+pub fn maps_kept() -> usize {
+    MAPS_KEPT.with(std::cell::Cell::get)
+}
+
+pub(crate) fn map_kept() {
+    MAPS_KEPT.with(|n| n.set(n.get() + 1));
+}
+
+/// Run once on this thread when it next lets go of the segment maps it kept
+/// for the end of its outermost seal fence, before the first of them goes
+pub fn before_kept_maps_go(hook: impl FnOnce() + 'static) {
+    KEPT_MAPS_LET_GO_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn kept_maps_let_go() {
+    run_hook(&KEPT_MAPS_LET_GO_HOOK);
 }
 
 /// One more read in `counter`, as (outside, under) the seal fence
 fn count_by_fence_depth(counter: &'static std::thread::LocalKey<std::cell::Cell<(usize, usize)>>) {
-    let under = SEAL_FENCE_DEPTH.with(std::cell::Cell::get) > 0;
+    let under = under_seal_fence();
     counter.with(|c| {
         let (outside, inside) = c.get();
         c.set(if under {
@@ -2134,5 +2146,6 @@ pub(super) fn reset() {
     INDEX_BOUND_HOT_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_CLAIM_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     CLAIM_VOLUMES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    KEPT_MAPS_LET_GO_HOOK.with(|slot| *slot.borrow_mut() = None);
     ROW_ORDER_ASKED_HOOK.with(|slot| *slot.borrow_mut() = None);
 }
