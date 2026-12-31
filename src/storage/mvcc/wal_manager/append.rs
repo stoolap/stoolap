@@ -179,6 +179,11 @@ impl WALManager {
             // Normal mode
             let need =
                 if durable && self.sync_mode == SyncMode::Full && operation.is_transaction_end() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if operation == WALOperationType::Commit {
+                        self.finish_full_commit(lsn)?;
+                        return Ok(lsn);
+                    }
                     Need::Synced
                 } else {
                     Need::Written
@@ -225,6 +230,17 @@ impl WALManager {
         if sync {
             crate::storage::failpoints::persistence::wal_sync_starting();
         }
+        self.flush_round(lsn, need, sync, operation)
+    }
+
+    #[inline]
+    pub(super) fn flush_round(
+        &self,
+        lsn: u64,
+        need: Need,
+        sync: bool,
+        operation: Option<WALOperationType>,
+    ) -> Result<()> {
         let mut wal_file = self.wal_file.lock();
         // Read only on a failure: a commit's flush allocates nothing for it
         let name = || self.current_wal_file.lock().clone();
@@ -252,6 +268,19 @@ impl WALManager {
                 return self.outcome(lsn, need, e);
             }
             if full_commit {
+                #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-failpoints")))]
+                crate::storage::failpoints::persistence::full_wal_synced();
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.full_commits.has_waiters() {
+                    let drained = {
+                        let mut buffer = self.buffer.lock();
+                        self.drain_locked(&mut wal_file, &mut buffer)
+                    };
+                    if let Err(e) = drained {
+                        self.clean_failure(&wal_file, &name(), self.failed_write_cut());
+                        return self.outcome(lsn, need, e);
+                    }
+                }
                 // Give the waiters a turn before draining another batch.
                 parking_lot::MutexGuard::unlock_fair(wal_file);
             }

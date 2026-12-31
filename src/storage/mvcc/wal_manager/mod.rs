@@ -30,6 +30,8 @@ use crate::storage::{PersistenceConfig, SyncMode};
 mod append;
 mod checkpoint;
 mod files;
+#[cfg(not(target_arch = "wasm32"))]
+mod full_commit;
 mod record;
 mod replay;
 mod scan;
@@ -117,6 +119,8 @@ pub struct WALManager {
     written_lsn: AtomicU64,
     /// The highest LSN durable: its file and every earlier one synced
     synced_lsn: AtomicU64,
+    #[cfg(not(target_arch = "wasm32"))]
+    full_commits: full_commit::Rounds,
     /// The LSN of the last record put in the buffer, read where it drains
     buffered_lsn: AtomicU64,
     /// Once the failure that poisoned the log is cleaned up: whether every
@@ -314,6 +318,8 @@ impl WALManager {
             poisoned: AtomicBool::new(false),
             written_lsn: AtomicU64::new(initial_lsn),
             synced_lsn: AtomicU64::new(initial_lsn),
+            #[cfg(not(target_arch = "wasm32"))]
+            full_commits: full_commit::Rounds::default(),
             buffered_lsn: AtomicU64::new(initial_lsn),
             failure_cleaned: Mutex::new(None),
             retired_cut_failed: AtomicBool::new(false),
