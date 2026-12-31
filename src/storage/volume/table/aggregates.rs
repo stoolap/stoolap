@@ -1231,6 +1231,58 @@ pub(super) fn accumulate_columnar(
     }
 }
 
+/// Each call's run over every row of a volume, from its statistics; None
+/// when they do not give one of them what the rows, added in order, would
+pub(super) fn runs_from_stats(
+    vol: &FrozenVolume,
+    mapping: &super::writer::ColumnMapping,
+    aggregates: &[AggregateCall],
+) -> Option<smallvec::SmallVec<[CompiledAggregate; 4]>> {
+    let meta = &vol.meta;
+    let rows = meta.row_count as i64;
+    let run = |(op, input): &AggregateCall| {
+        if *op == AggregateOp::CountStar {
+            return Some(CompiledAggregate::CountStar { count: rows });
+        }
+        let super::writer::ColSource::Volume(col) = *mapping.sources.get(input.column()?)? else {
+            return None;
+        };
+        let nulls = i64::from(meta.zone_maps.get(col)?.null_count);
+        if *op == AggregateOp::Count {
+            return Some(CompiledAggregate::Count {
+                count: rows - nulls,
+            });
+        }
+        // The loop keeps a NaN's own bits, and the bounds of a time column
+        // in the older form are not trusted
+        if meta.nan_count(col) != Some(0) || meta.legacy_timestamps.contains(&col) {
+            return None;
+        }
+        match op {
+            AggregateOp::Sum | AggregateOp::Avg => {
+                // FLOAT sums merge by their values' sizes, which statistics only bound
+                if *meta.column_types.get(col)? != DataType::Integer {
+                    return None;
+                }
+                let mut state = SumAccumulator::default();
+                meta.add_stats_sum(col, false, &mut state)
+                    .then_some(match op {
+                        AggregateOp::Sum => CompiledAggregate::Sum { state },
+                        _ => CompiledAggregate::Avg { state },
+                    })
+            }
+            AggregateOp::Min => Some(CompiledAggregate::Min {
+                min_value: meta.stats_min(col)?.cloned(),
+            }),
+            AggregateOp::Max => Some(CompiledAggregate::Max {
+                max_value: meta.stats_max(col)?.cloned(),
+            }),
+            _ => None,
+        }
+    };
+    aggregates.iter().map(run).collect()
+}
+
 /// Whether the filtered and grouped storage aggregates take every call:
 /// SUM and AVG over numbers, MIN and MAX over numbers and timestamps, FIRST
 /// and LAST of a number, timestamp or boolean by one of those, read from a

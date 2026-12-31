@@ -1100,6 +1100,23 @@ impl SegmentedTable {
                         }
                         return Ok(None);
                     }
+                    // Every row shown and none left to test: the one group's
+                    // calls are answered by the volume's statistics
+                    if phys_preds.is_empty()
+                        && phys_pairs.is_empty()
+                        && phys_computed.is_empty()
+                        && shown.0.is_none()
+                        && matches!(group_column, GroupColumn::None)
+                        && let Some(runs) = runs_from_stats(vol, mapping, aggregates)
+                        && let Some(group) = part.group(&[] as &[Value])
+                    {
+                        deadline.check()?;
+                        for (run, of_volume) in part.aggregates(group).iter_mut().zip(runs) {
+                            *run = of_volume;
+                        }
+                        ProofPath::Statistics.took(&proofs);
+                        return Ok(Some(part));
+                    }
                     let calls = (&**vol, mapping, aggregates);
                     let rows = (
                         &phys_preds[..],

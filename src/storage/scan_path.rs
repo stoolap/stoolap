@@ -69,10 +69,12 @@ impl ScanPath {
 pub(crate) enum ProofPath {
     /// A condition every row of a volume passes, tested on none of them
     Condition,
+    /// The rows of a volume with no condition left, answered by its statistics
+    Statistics,
 }
 
 impl ProofPath {
-    pub(crate) const ALL: [ProofPath; 1] = [ProofPath::Condition];
+    pub(crate) const ALL: [ProofPath; 2] = [ProofPath::Condition, ProofPath::Statistics];
 
     /// Marks the path in `taken`, which the volumes of a read share
     #[inline]
@@ -102,6 +104,7 @@ impl ProofPath {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             ProofPath::Condition => "condition_proved",
+            ProofPath::Statistics => "statistics",
         }
     }
 }

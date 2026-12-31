@@ -46,9 +46,9 @@ mod write;
 pub(crate) use estimate::{sealed_equal_count, sealed_view, SealedView, SEALED_PROBES};
 
 use aggregates::{
-    accumulate_columnar, compare_f64, compare_i64, row_groups, typed_aggregates_answer,
-    walk_column, BucketGroups, ColdInput, FixedGroup, GroupColumn, GroupOf, IntegerGroups,
-    ManyGroups, RichInputs, ShownRows, TextGroups, VolumeInputs,
+    accumulate_columnar, compare_f64, compare_i64, row_groups, runs_from_stats,
+    typed_aggregates_answer, walk_column, BucketGroups, ColdInput, FixedGroup, GroupColumn,
+    GroupOf, IntegerGroups, ManyGroups, RichInputs, ShownRows, TextGroups, VolumeInputs,
 };
 use indexes::{UniqueDecision, UniqueKey};
 use reach::{

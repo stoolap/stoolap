@@ -17,12 +17,15 @@ use std::sync::Arc;
 use ahash::AHashMap;
 
 use crate::common::SmartString;
-use crate::core::{DataType, Operator, Value};
+use crate::core::{DataType, Operator, SumAccumulator, Value};
 
 use super::super::column::ZoneMap;
 use super::super::row_ids::RowIds;
 use super::super::stats::VolumeAggregateStats;
 use super::{read_exact_at, VolumeFile};
+
+/// The extreme of a column whose NaN cells decide it
+static NAN: Value = Value::Float(f64::NAN);
 
 /// Immutable metadata shared across hot/warm/cold volume tiers.
 /// Wrapped in Arc so eviction only swaps LazyColumns, zero allocation.
@@ -391,6 +394,58 @@ impl VolumeMeta {
         let non_null = u64::from(zone.row_count.saturating_sub(zone.null_count));
         debug_assert!(non_null >= stats.non_null_count);
         Some(non_null.saturating_sub(stats.non_null_count))
+    }
+
+    /// Adds the cells of number column `col` to `sum` from the stats, a
+    /// FLOAT column's when `as_float`; false, with nothing added, when the
+    /// stats do not cover them
+    #[inline]
+    pub(crate) fn add_stats_sum(
+        &self,
+        col: usize,
+        as_float: bool,
+        sum: &mut SumAccumulator,
+    ) -> bool {
+        // The stats leave NaN out; SUM and AVG take it in
+        let (Some(nans), Some(stats)) = (self.nan_count(col), self.stats.columns.get(col)) else {
+            return false;
+        };
+        let (int_part, float_part) = stats.sum_parts();
+        let infinite = |v: &Value| matches!(v, Value::Float(f) if f.is_infinite());
+        let non_finite = infinite(&stats.min) || infinite(&stats.max);
+        sum.add_bounded_parts(
+            (int_part, float_part, stats.magnitude_bound()),
+            as_float,
+            non_finite,
+            stats.numeric_count,
+        );
+        if nans > 0 {
+            sum.add_parts(0, f64::NAN, true, true, nans);
+        }
+        true
+    }
+
+    /// The least cell of `col` from the stats, the inner None when each is
+    /// NULL; None when the stats do not cover the column
+    #[inline]
+    pub(crate) fn stats_min(&self, col: usize) -> Option<Option<&Value>> {
+        let (nans, least) = (self.nan_count(col)?, &self.stats.columns.get(col)?.min);
+        // The stats leave NaN out; it is the minimum only alone
+        Some(match least.is_null() {
+            false => Some(least),
+            true => (nans > 0).then_some(&NAN),
+        })
+    }
+
+    /// [`Self::stats_min`] for the greatest cell
+    #[inline]
+    pub(crate) fn stats_max(&self, col: usize) -> Option<Option<&Value>> {
+        let (nans, greatest) = (self.nan_count(col)?, &self.stats.columns.get(col)?.max);
+        // The stats leave NaN out; any NaN is the maximum
+        Some(match nans > 0 {
+            true => Some(&NAN),
+            false => (!greatest.is_null()).then_some(greatest),
+        })
     }
 
     /// Whether the volume's zone map shows that every row passes
