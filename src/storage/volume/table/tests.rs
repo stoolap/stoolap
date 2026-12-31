@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::super::secondary::tests::SERIAL;
 use super::super::side_index::SideIndexDef;
 use super::super::writer::VolumeBuilder;
 use super::top_k::{KeptRows, TopK};
@@ -1014,6 +1015,7 @@ fn add_history(
 
 #[test]
 fn a_future_history_version_bounds_an_overlapping_volume_without_answering() {
+    let _serial = SERIAL.lock();
     let (schema, def) = history();
     let time = chrono::DateTime::from_timestamp_nanos;
     let dir = tempfile::tempdir().unwrap();
@@ -1058,6 +1060,7 @@ fn a_history_read_ends_at_its_time_when_no_later_volume_may_hold_the_key() {
     use super::super::column::ROW_GROUP_SIZE;
     use crate::storage::failpoints::volume::{fail_group_decode, thread_index_reads};
 
+    let _serial = SERIAL.lock();
     let (schema, def) = history();
     let last = ROW_GROUP_SIZE as i64 + 1;
     // Only the first row began by the time, and the key is in the second group
@@ -1127,6 +1130,7 @@ fn a_history_read_asks_the_later_volumes_once_and_by_its_deadline() {
     use crate::common::failpoints::{an_hour_away, keep_deadlines, pass_deadline_after_here};
     use crate::storage::failpoints::volume::take_later_volumes_asked;
 
+    let _serial = SERIAL.lock();
     let _guard = crate::storage::failpoints::guard();
     let (schema, _) = history();
     let last = 3 * ROW_GROUP_SIZE as i64 + 2;

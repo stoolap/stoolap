@@ -162,4 +162,4 @@ pub(crate) const MAX_BYTE_KEY: usize = PAGE_BYTES - PAGE_OVERHEAD - BYTE_KEY_OVE
 pub(crate) const KEY_BUFFER_BYTES: usize = 2 * PAGE_BYTES;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

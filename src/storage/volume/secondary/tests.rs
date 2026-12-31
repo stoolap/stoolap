@@ -26,7 +26,9 @@ use super::pages::{DEFAULT_BUDGET_BYTES, DEFAULT_BUILD_BUDGET_BYTES};
 use super::side_index::{Capability, Domain, KeyKind, Outcome, SideTarget};
 use super::*;
 
-static SERIAL: Mutex<()> = Mutex::new(());
+/// Held by a test that builds side files: their budgets and counts are the
+/// process's
+pub(in crate::storage::volume) static SERIAL: Mutex<()> = Mutex::new(());
 
 /// A run of `keys`, each at the position of its index, sorted
 fn sorted_run(keys: &[Vec<u8>]) -> Vec<(Vec<u8>, u32)> {
