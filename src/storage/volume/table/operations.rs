@@ -193,7 +193,8 @@ impl Table for SegmentedTable {
         let prepared =
             self.prepare_cold_deletes(&mgr, Some(row_ids), None, true, Deadline::NONE)?;
         let hot_ids = prepared.hot_ids.as_deref().unwrap_or(row_ids);
-        self.apply_cold_deletes(prepared.deletes, prepared.seen, |hot, changed| {
+        let seen = self.round_seen(&prepared.held, prepared.quiet);
+        self.apply_cold_deletes(prepared.deletes, seen, |hot, changed| {
             if !changed.is_empty() {
                 let ids: Vec<i64> = hot_ids.iter().chain(changed).copied().collect();
                 hot.delete_by_row_ids(&ids)
@@ -219,12 +220,12 @@ impl Table for SegmentedTable {
         // A sealed row the snapshot still holds is there to delete; a row
         // it does not is the hot store's, deleted if still visible
         let mut prepared = self.prepare_cold_deletes(&mgr, Some(row_ids), None, true, deadline)?;
+        let seen = self.round_seen(&prepared.held, prepared.quiet);
         let Some(mut hot_ids) = prepared.hot_ids else {
-            let count =
-                self.apply_cold_deletes_unless_held(prepared.deletes, prepared.seen, |hot, _| {
-                    let count = hot.delete_found(row_ids, found, changed, deadline)?;
-                    Ok((changed.len() == handed).then_some(count))
-                })?;
+            let count = self.apply_cold_deletes_unless_held(prepared.deletes, seen, |hot, _| {
+                let count = hot.delete_found(row_ids, found, changed, deadline)?;
+                Ok((changed.len() == handed).then_some(count))
+            })?;
             return Ok(count.unwrap_or_default());
         };
         // A sealed row in a volume the table held when the rows were found,
@@ -250,16 +251,15 @@ impl Table for SegmentedTable {
             }
         }
         let mut offered = None;
-        let count =
-            self.apply_cold_deletes_unless_held(prepared.deletes, prepared.seen, |hot, own| {
-                hot_ids.extend_from_slice(own);
-                if hot_ids.is_empty() {
-                    return Ok(Some(0));
-                }
-                offered = Some(hot_ids.clone());
-                let count = hot.delete_found(&mut hot_ids, found, changed, deadline)?;
-                Ok((changed.len() == handed).then_some(count))
-            })?;
+        let count = self.apply_cold_deletes_unless_held(prepared.deletes, seen, |hot, own| {
+            hot_ids.extend_from_slice(own);
+            if hot_ids.is_empty() {
+                return Ok(Some(0));
+            }
+            offered = Some(hot_ids.clone());
+            let count = hot.delete_found(&mut hot_ids, found, changed, deadline)?;
+            Ok((changed.len() == handed).then_some(count))
+        })?;
         let Some(count) = count else {
             return Ok(0);
         };
@@ -319,7 +319,8 @@ impl Table for SegmentedTable {
         if let Some(ids) = bare.then(|| self.named_keys(access, where_expr)).flatten() {
             let mgr = Arc::clone(&self.segment_mgr);
             let prepared = self.prepare_cold_deletes(&mgr, Some(&ids), None, false, deadline)?;
-            return self.apply_cold_deletes(prepared.deletes, prepared.seen, |hot, _| {
+            let seen = self.round_seen(&prepared.held, prepared.quiet);
+            return self.apply_cold_deletes(prepared.deletes, seen, |hot, _| {
                 hot.delete(access, where_expr, deadline)
             });
         }
@@ -327,8 +328,9 @@ impl Table for SegmentedTable {
         // the fence; under it they are claimed, then the hot rows deleted
         let mgr = Arc::clone(&self.segment_mgr);
         let prepared = self.prepare_cold_deletes(&mgr, None, where_expr, false, deadline)?;
+        let seen = self.round_seen(&prepared.held, prepared.quiet);
         // A row changed since the round meets the filter again in the hot half
-        self.apply_cold_deletes(prepared.deletes, prepared.seen, |hot, _| {
+        self.apply_cold_deletes(prepared.deletes, seen, |hot, _| {
             hot.delete(access, where_expr, deadline)
         })
     }
@@ -519,6 +521,15 @@ impl Table for SegmentedTable {
         deadline: Deadline,
     ) -> Result<()> {
         self.fetch_rows_needed_into(row_ids, (filter, None), buffer, deadline)
+    }
+
+    fn first_row_past(
+        &self,
+        asks: &KeyPast,
+        needed: Option<&[bool]>,
+        deadline: Deadline,
+    ) -> Result<Option<(i64, Row)>> {
+        self.first_row_past_impl(asks, needed, deadline)
     }
 
     // =========================================================================

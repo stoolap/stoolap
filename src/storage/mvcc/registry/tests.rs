@@ -804,6 +804,29 @@ fn a_view_hides_a_commit_in_flight_and_shows_one_completed_above_it() {
 }
 
 #[test]
+fn a_read_of_many_commits_leaves_out_the_one_in_flight_below_a_complete_one() {
+    let registry = Arc::new(TransactionRegistry::new());
+    let (first, _) = registry.begin_transaction();
+    registry.commit_transaction(first);
+    let (a, _) = registry.begin_transaction();
+    let (b, _) = registry.begin_transaction();
+    let a_seq = registry.start_commit(a) as u64;
+    let b_seq = registry.start_commit(b) as u64;
+    registry.complete_commit(b);
+    let (cut, view) = (registry.commit_cut(), registry.capture_view());
+    registry.complete_commit(a);
+    let (every, later) = (CommitCut::every(), registry.commit_cut());
+    // The commit in flight is one the cut, the view or both leave out
+    let reads = [(&cut, None), (&every, Some(&view)), (&later, Some(&view))];
+    for (cut, view) in reads {
+        let shows = cut.shows_each(view);
+        let shown = [1, a_seq - 1, a_seq, b_seq, b_seq + 1].map(shows);
+        assert_eq!(shown, [true, true, false, true, false]);
+    }
+    assert!(later.shows_each(None)(a_seq));
+}
+
+#[test]
 fn a_commit_sequence_is_taken_under_the_lock_views_are_taken_in() {
     let registry = Arc::new(TransactionRegistry::new());
     let (a, _) = registry.begin_transaction();

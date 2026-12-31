@@ -37,16 +37,17 @@ use stoolap::Database;
 const WATCHDOG: Duration = Duration::from_secs(10);
 
 fn open(dir: &Path) -> Database {
+    open_with(dir, "")
+}
+
+fn open_with(dir: &Path, clause: &str) -> Database {
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=3600&compact_threshold=1000",
         dir.display()
     ))
     .unwrap();
-    db.execute(
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER, v INTEGER)",
-        (),
-    )
-    .unwrap();
+    let table = "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER, v INTEGER)";
+    db.execute(&format!("{table} {clause}"), ()).unwrap();
     db
 }
 
@@ -295,6 +296,207 @@ fn a_row_another_transaction_deleted_and_collected_while_prepared_is_a_write_con
     assert!(done.get(), "the delete was not collected inside the round");
     assert!(is_write_conflict(&deleted), "{deleted:?}");
     assert_eq!(count(&db, "SELECT COUNT(*) FROM t WHERE id = 2"), 1);
+}
+
+/// From another thread: deletes the row and commits, collects its hot version
+/// and compacts; whether all of it was done and the tombstone was applied
+fn delete_and_compact_away_apart(db: &Database, id: i64) -> bool {
+    let db = db.clone();
+    on_thread(move || {
+        db.execute("DELETE FROM t WHERE id = $1", (id,)).unwrap();
+        let (removed, applied) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+        let slot = Rc::clone(&removed);
+        stoolap::test_failpoints::after_gc_rows_removed(move || slot.set(true));
+        db.execute("VACUUM", ()).unwrap();
+        let slot = Rc::clone(&applied);
+        stoolap::test_failpoints::after_compaction_dedup(move |pairs| slot.set(pairs));
+        db.engine().compact_for_test().unwrap();
+        (removed.get(), applied.get())
+    }) == Some((true, 1))
+}
+
+/// Rows 1 and 2 sealed in one volume and row 3 in another, then `sql` run
+/// with `meanwhile` between its round and its claims, which must tell it is
+/// done; the result, and the rows as (id, x) after a reopen
+fn run_with(
+    sql: &str,
+    meanwhile: impl FnOnce(&Database) -> bool + 'static,
+) -> (stoolap::core::Result<i64>, Vec<(i64, i64)>) {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    seal_rows(&db, &[(1, 10), (2, 20)]);
+    seal_rows(&db, &[(3, 30)]);
+    run_on(db, dir.path(), sql, meanwhile)
+}
+
+/// The same on `db`, which `dir` holds
+fn run_on(
+    db: Database,
+    dir: &Path,
+    sql: &str,
+    meanwhile: impl FnOnce(&Database) -> bool + 'static,
+) -> (stoolap::core::Result<i64>, Vec<(i64, i64)>) {
+    let other = db.clone();
+    let done = Rc::new(Cell::new(false));
+    let slot = Rc::clone(&done);
+    stoolap::test_failpoints::after_cold_round_settled(move || slot.set(meanwhile(&other)));
+    let written = db.execute(sql, ());
+    assert!(done.get(), "{sql}: the other work did not finish");
+    drop(db);
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    let rows = db.query("SELECT id, x FROM t ORDER BY id", ()).unwrap();
+    let rows = rows.map(|row| row.unwrap()).map(|row| {
+        let at = |column| row.get::<i64>(column).unwrap();
+        (at(0), at(1))
+    });
+    (written, rows.collect())
+}
+
+#[test]
+fn a_row_deleted_and_compacted_away_after_the_round_stood_is_a_write_conflict() {
+    let statements = [
+        "UPDATE t SET x = 7 WHERE id = 1",
+        "UPDATE t SET x = 7 WHERE v <= 20",
+        "UPDATE t SET x = 0 WHERE v <= 20",
+        "DELETE FROM t WHERE id = 1",
+        "DELETE FROM t WHERE v <= 20",
+    ];
+    let answers = statements.map(|sql| {
+        let (written, rows) = run_with(sql, |db| delete_and_compact_away_apart(db, 1));
+        (sql, is_write_conflict(&written), rows)
+    });
+    let refused = statements.map(|sql| (sql, true, vec![(2, 0), (3, 0)]));
+    assert_eq!(answers, refused);
+}
+
+#[test]
+fn a_row_compacted_away_after_a_round_beside_a_commit_in_flight_is_a_write_conflict() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    seal_rows(&db, &[(1, 10), (2, 20)]);
+    seal_rows(&db, &[(3, 30)]);
+    let (paused_tx, paused) = mpsc::channel();
+    let (go, go_rx) = mpsc::channel::<()>();
+    let other = db.clone();
+    let committing = std::thread::spawn(move || {
+        stoolap::test_failpoints::before_commit_marker(move || {
+            let _ = paused_tx.send(());
+            let _ = go_rx.recv_timeout(WATCHDOG);
+        });
+        other.execute("INSERT INTO u VALUES (1)", ()).is_ok()
+    });
+    paused.recv_timeout(WATCHDOG).unwrap();
+    let other = db.clone();
+    let done = Rc::new(Cell::new(false));
+    let slot = Rc::clone(&done);
+    stoolap::test_failpoints::after_cold_round_settled(move || {
+        go.send(()).unwrap();
+        slot.set(committing.join().unwrap() && delete_and_compact_away_apart(&other, 1));
+    });
+    let written = db.execute("UPDATE t SET x = 7 WHERE id = 1", ());
+    assert!(done.get(), "the delete was not compacted away in time");
+    assert!(is_write_conflict(&written), "{written:?}");
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM t WHERE id = 1"), 0);
+}
+
+#[test]
+fn a_compaction_that_moves_the_prepared_rows_is_no_conflict() {
+    for (sql, expected) in [
+        ("UPDATE t SET x = 7 WHERE id = 1", vec![(1, 7), (2, 0)]),
+        ("UPDATE t SET x = 7 WHERE v <= 20", vec![(1, 7), (2, 7)]),
+        ("DELETE FROM t WHERE id = 1", vec![(2, 0)]),
+    ] {
+        let (written, rows) = run_with(sql, |db| delete_and_compact_away_apart(db, 3));
+        let changed = if sql.contains("id = 1") { 1 } else { 2 };
+        assert_eq!(written.unwrap(), changed, "{sql}");
+        assert_eq!(rows, expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_claim_after_a_compaction_does_not_ask_a_reopened_volume_its_row_order() {
+    use stoolap::test_failpoints::{under_seal_fence, when_row_order_is_asked};
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_with(dir.path(), "CLUSTER BY (v)");
+    // Too large beside the other volume for the compaction to rewrite it
+    let large: Vec<(i64, i64)> = (1..=200).map(|id| (id, 201 - id)).collect();
+    seal_rows(&db, &large);
+    seal_rows(&db, &[(900, 900), (901, 901)]);
+    drop(db);
+    let db = Database::open(&format!("file://{}", dir.path().display())).unwrap();
+    let asked = Rc::new(Cell::new(false));
+    let slot = Rc::clone(&asked);
+    let sql = "UPDATE t SET x = 7 WHERE v <= 3";
+    let (written, rows) = run_on(db, dir.path(), sql, move |db| {
+        let compacted = delete_and_compact_away_apart(db, 900);
+        when_row_order_is_asked(move || slot.set(under_seal_fence()));
+        compacted
+    });
+    assert!(!asked.get(), "the order was asked under the fence");
+    assert_eq!(written.unwrap(), 3);
+    let changed: Vec<i64> = rows.iter().filter(|r| r.1 == 7).map(|r| r.0).collect();
+    assert_eq!((rows.len(), changed), (201, vec![198, 199, 200]));
+}
+
+#[test]
+fn a_claim_tells_a_moved_row_of_a_clustered_table_from_one_compacted_away() {
+    for (gone, refused, expected) in [
+        (9, false, [(1, 7), (2, 7), (4, 7)]),
+        (1, true, [(2, 0), (4, 0), (9, 0)]),
+    ] {
+        let _guard = FailpointGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_with(dir.path(), "CLUSTER BY (v)");
+        seal_rows(&db, &[(1, 30), (2, 20), (4, 10)]);
+        seal_rows(&db, &[(9, 40)]);
+        let sql = "UPDATE t SET x = 7 WHERE v <= 30";
+        let compacted = move |db: &Database| delete_and_compact_away_apart(db, gone);
+        let (written, rows) = run_on(db, dir.path(), sql, compacted);
+        assert_eq!(is_write_conflict(&written), refused, "{gone}: {written:?}");
+        assert_eq!(rows, expected, "{gone}");
+    }
+}
+
+#[test]
+fn a_row_truncated_after_the_round_stood_does_not_come_back() {
+    for sql in [
+        "UPDATE t SET x = 7 WHERE id = 1",
+        "DELETE FROM t WHERE v <= 20",
+    ] {
+        let (written, rows) = run_with(sql, |db| execute_apart(db, "TRUNCATE TABLE t"));
+        assert!(is_write_conflict(&written), "{sql}: {written:?}");
+        assert_eq!(rows, [], "{sql}");
+    }
+}
+
+#[test]
+fn a_tombstone_added_beside_those_the_round_read_is_a_write_conflict() {
+    for sql in [
+        "DELETE FROM t WHERE v <= 20",
+        "UPDATE t SET x = 7 WHERE v <= 20",
+        "UPDATE t SET x = 0 WHERE v <= 20",
+    ] {
+        let _guard = FailpointGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path());
+        seal_rows(&db, &[(1, 10), (2, 20), (3, 30)]);
+        db.execute("DELETE FROM t WHERE id = 3", ()).unwrap();
+        db.execute("VACUUM", ()).unwrap();
+        let other = db.clone();
+        let done = Rc::new(Cell::new(false));
+        let slot = Rc::clone(&done);
+        after_cold_round_prepared(move || slot.set(delete_and_collect_apart(&other)));
+        let written = db.execute(sql, ());
+        assert!(done.get(), "{sql}: the delete was not collected in time");
+        assert!(is_write_conflict(&written), "{sql}: {written:?}");
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM t"), 1, "{sql}");
+        assert_eq!(count(&db, "SELECT x FROM t WHERE id = 2"), 0, "{sql}");
+    }
 }
 
 /// Seals a row in each of the next two DELETE rounds, then drops column

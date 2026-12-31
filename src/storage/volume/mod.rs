@@ -60,6 +60,7 @@
 pub mod column;
 pub mod format;
 pub mod group_cache;
+pub(crate) mod hidden_rows;
 pub mod io;
 pub mod manifest;
 pub mod merge;

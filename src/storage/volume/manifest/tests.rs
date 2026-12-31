@@ -100,7 +100,7 @@ fn tombstones_take_away_only_visible_copies() {
         visible, 1011,
         "bits past a volume's last row count for nothing"
     );
-    let walking = |tombstones: &KeyMap<i64, u64>| {
+    let walking = |tombstones: &TombstoneSet| {
         let before = crate::storage::failpoints::volume::count_ids_walked();
         let hits = tombstoned_visible(&segments, tombstones, &bounds);
         (
@@ -109,7 +109,7 @@ fn tombstones_take_away_only_visible_copies() {
         )
     };
 
-    let few: KeyMap<i64, u64> = [5, 7, 9_999, 4001, 5001, 50]
+    let few: TombstoneSet = [5, 7, 9_999, 4001, 5001, 50]
         .into_iter()
         .map(|id| (id, 1))
         .collect();
@@ -121,7 +121,7 @@ fn tombstones_take_away_only_visible_copies() {
     assert!(same_as_walk(1011 - 5, &segments, &few));
     assert!(segments[&4].volume.meta.row_order.get().is_none());
 
-    let dense: KeyMap<i64, u64> = (0..100).map(|id| (id, 1)).collect();
+    let dense: TombstoneSet = (0..100).map(|id| (id, 1)).collect();
     let (dense_hits, dense_walked) = walking(&dense);
     assert_eq!(dense_hits, 100);
     assert!(same_as_walk(1011 - 100, &segments, &dense));
@@ -133,7 +133,7 @@ fn tombstones_take_away_only_visible_copies() {
 }
 
 #[test]
-fn a_tombstone_map_mostly_emptied_is_walked_against_not_scanned_per_segment() {
+fn a_tombstone_set_mostly_emptied_costs_a_count_what_it_still_holds() {
     let segments: KeyMap<u64, ColdSegment> = [
         (1, segment_holding(&(0..1000).collect::<Vec<_>>(), None)),
         (2, segment_holding(&(1000..2000).collect::<Vec<_>>(), None)),
@@ -141,39 +141,16 @@ fn a_tombstone_map_mostly_emptied_is_walked_against_not_scanned_per_segment() {
     .into_iter()
     .collect();
     let bounds = [(1, 0, 999), (2, 1000, 1999)];
-    let mut tombstones: KeyMap<i64, u64> = (0..100_000).map(|id| (id, 1)).collect();
-    tombstones.retain(|&id, _| id == 5);
-    assert!(tombstones.capacity() >= 100_000);
+    let mut tombstones: Tombstones = (0..100_000).map(|id| (id, 1)).collect();
+    let gone: Vec<_> = (0..100_000).filter(|&id| id != 5).collect();
+    assert!(tombstones.remove_each(gone.iter().map(|&id| (id, None))));
     let before = crate::storage::failpoints::volume::count_ids_walked();
     assert_eq!(tombstoned_visible(&segments, &tombstones, &bounds), 1);
     if cfg!(feature = "test-failpoints") {
         assert_eq!(
             crate::storage::failpoints::volume::count_ids_walked() - before,
-            2000,
-            "two walks cost less than scanning the emptied map once per segment"
-        );
-    }
-
-    let mut sparse: KeyMap<i64, u64> = (0..10_000).map(|id| (id, 1)).collect();
-    sparse.clear();
-    sparse.insert(30_005, 1);
-    let segments: KeyMap<u64, ColdSegment> = [
-        (1, segment_holding(&(0..30_000).collect::<Vec<_>>(), None)),
-        (
-            2,
-            segment_holding(&(30_000..31_000).collect::<Vec<_>>(), None),
-        ),
-    ]
-    .into_iter()
-    .collect();
-    let bounds = [(1, 0, 29_999), (2, 30_000, 30_999)];
-    let before = crate::storage::failpoints::volume::count_ids_walked();
-    assert_eq!(tombstoned_visible(&segments, &sparse, &bounds), 1);
-    if cfg!(feature = "test-failpoints") {
-        assert_eq!(
-            crate::storage::failpoints::volume::count_ids_walked() - before,
-            1000,
-            "a second pass over the sparse map costs more than walking volume 2"
+            0,
+            "one volume is searched for the tombstone left, the other skipped"
         );
     }
 }
@@ -192,7 +169,7 @@ fn many_small_segments_find_their_ranges_by_search() {
     let bounds: Vec<(u64, i64, i64)> = (0..1024u64)
         .map(|s| (s, s as i64 * 100, s as i64 * 100 + 99))
         .collect();
-    let tombstones: KeyMap<i64, u64> = [(5, 1)].into_iter().collect();
+    let tombstones = [(5, 1)].into_iter().collect();
     let before = crate::storage::failpoints::volume::count_bounds_probes();
     assert_eq!(tombstoned_visible(&segments, &tombstones, &bounds), 1);
     if cfg!(feature = "test-failpoints") {
@@ -258,7 +235,7 @@ fn test_manifest_serialize_roundtrip() {
     m.next_segment_id = 5;
     m.checkpoint_lsn = 42;
     m.table_id = TableId::from_bits(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
-    let tombstones: KeyMap<i64, u64> = [(10, 0), (20, 3), (30, 0)].into_iter().collect();
+    let tombstones = [(10, 0), (20, 3), (30, 0)].into_iter().collect();
     m.add_segment(SegmentMeta {
         segment_id: 1,
         file_path: PathBuf::from("seg_0001.vol"),
@@ -305,12 +282,29 @@ fn test_manifest_serialize_roundtrip() {
 }
 
 #[test]
+fn a_cleanup_keeps_a_tombstone_of_the_largest_sequence_in_the_manifest() {
+    let mgr = SegmentManager::new("t", None);
+    mgr.add_tombstones(&[1], u64::MAX);
+    mgr.add_tombstones(&[2, 3], 7);
+    let stored = || {
+        let data = mgr.manifest().serialize(&mgr.tombstone_set()).unwrap();
+        let mut stored = TableManifest::deserialize(&data).unwrap().tombstones;
+        stored.sort_unstable();
+        stored
+    };
+    mgr.remove_tombstones_for_rows(&[2]);
+    assert_eq!(stored(), [(1, u64::MAX), (3, 7)]);
+    mgr.remove_tombstones_for_rows(&[1]);
+    assert_eq!(stored(), [(3, 7)]);
+}
+
+#[test]
 fn test_manifest_serialize_reserves_once() {
     let mut m = TableManifest::new("t");
     m.column_renames
         .push((SmartString::from("a"), SmartString::from("b")));
     m.dropped_columns.push((SmartString::from("c"), 2));
-    let tombstones: KeyMap<i64, u64> = (0..10_000).map(|id| (id, 1)).collect();
+    let tombstones = (0..10_000).map(|id| (id, 1)).collect();
     let data = m.serialize(&tombstones).unwrap();
     assert_eq!(
         data.capacity(),
@@ -343,7 +337,7 @@ fn test_manifest_disk_roundtrip() {
     let path = dir.path().join("manifest.bin");
 
     let mut m = TableManifest::new("disk_test");
-    let tombstones: KeyMap<i64, u64> = [(5, 0), (10, 0)].into_iter().collect();
+    let tombstones = [(5, 0), (10, 0)].into_iter().collect();
     m.add_segment(SegmentMeta {
         segment_id: 1,
         file_path: PathBuf::from("vol.vol"),
@@ -419,11 +413,7 @@ fn test_segment_manager_register_and_query() {
 }
 
 fn tombstones_of(mgr: &SegmentManager) -> Vec<(i64, u64)> {
-    let mut all: Vec<(i64, u64)> = mgr
-        .tombstone_set_arc()
-        .iter()
-        .map(|(&rid, &seq)| (rid, seq))
-        .collect();
+    let mut all: Vec<(i64, u64)> = mgr.tombstone_set().iter().collect();
     all.sort_unstable();
     all
 }
@@ -433,21 +423,20 @@ fn a_cleanup_that_removes_nothing_leaves_the_shared_map_in_place() {
     let mgr = SegmentManager::new("t", None);
     let ids: Vec<i64> = (1..=1_000).collect();
     mgr.add_tombstones(&ids, 1);
-    let snapshot = mgr.tombstone_set_arc();
+    let snapshot = mgr.tombstone_set();
 
-    let absent: KeySet<i64> = [5_000, 5_001].into_iter().collect();
-    mgr.remove_tombstones_for_rows(&absent);
+    mgr.remove_tombstones_for_rows(&[5_000, 5_001]);
     assert!(
-        Arc::ptr_eq(&snapshot, &mgr.tombstone_set_arc()),
+        snapshot.is_same(&mgr.tombstone_set()),
         "removing absent ids copied the map"
     );
 
     mgr.add_tombstones(&ids, 2);
-    let restamped = mgr.tombstone_set_arc();
-    let applied: Vec<(i64, u64)> = snapshot.iter().map(|(&r, &s)| (r, s)).collect();
+    let restamped = mgr.tombstone_set();
+    let applied: Vec<(i64, u64)> = snapshot.iter().collect();
     mgr.remove_applied_tombstones(&applied);
     assert!(
-        Arc::ptr_eq(&restamped, &mgr.tombstone_set_arc()),
+        restamped.is_same(&mgr.tombstone_set()),
         "a cleanup whose sequences all changed copied the map"
     );
     assert_eq!(mgr.tombstone_count(), 1_000);
@@ -460,7 +449,7 @@ fn a_small_cleanup_visits_its_batch_not_the_map() {
     mgr.add_tombstones(&ids, 1);
     let visits = || CLEANUP_VISITS.with(|v| v.get());
 
-    let batch: KeySet<i64> = (0..10).collect();
+    let batch: Vec<i64> = (0..10).collect();
     let before = visits();
     mgr.remove_tombstones_for_rows(&batch);
     assert!(visits() - before <= 20, "visited {}", visits() - before);
@@ -473,57 +462,42 @@ fn a_small_cleanup_visits_its_batch_not_the_map() {
 }
 
 #[test]
-fn a_map_held_alone_is_walked_once() {
+fn a_cleanup_that_removes_nothing_keeps_the_count() {
     use std::sync::atomic::Ordering::Relaxed;
     let mgr = SegmentManager::new("t", None);
-    let ids: Vec<i64> = (0..100_000).collect();
+    let ids: Vec<i64> = (0..1_000).collect();
     mgr.add_tombstones(&ids, 1);
-    let (last, capacity) = {
-        let ts = mgr.tombstone_set_arc();
-        (ts.keys().copied().last().unwrap(), ts.capacity())
-    };
-    let mut targets: KeySet<i64> = KeySet::with_capacity_and_hasher(capacity, Default::default());
-    targets.insert(last);
-    targets.insert(-1);
-    let visits = || CLEANUP_VISITS.with(|v| v.get());
-
-    let before = visits();
-    mgr.remove_tombstones_for_rows(&targets);
-    assert!(
-        visits() - before <= 100_000,
-        "visited {}",
-        visits() - before
-    );
-    assert_eq!(mgr.tombstone_count(), 99_999);
+    mgr.remove_tombstones_for_rows(&[999, -1]);
+    assert_eq!(mgr.tombstone_count(), 999);
 
     let epoch = mgr.count_epoch.load(Relaxed);
-    mgr.remove_tombstones_for_rows(&targets);
-    assert_eq!(
-        mgr.count_epoch.load(Relaxed),
-        epoch,
-        "a cleanup that removed nothing reset the count"
-    );
+    mgr.remove_tombstones_for_rows(&[999, -1]);
+    mgr.remove_applied_tombstones(&[(5, 2), (-1, 1)]);
+    assert_eq!(mgr.count_epoch.load(Relaxed), epoch);
+    assert_eq!(mgr.tombstone_count(), 999);
 }
 
 #[test]
 fn a_cleanup_keeps_old_views_newer_stamps_and_other_ids() {
-    // A small target set walks the targets; a large one walks the map
+    // Fewer ids named than the set holds, and more
     for extra in [0_i64, 1_000] {
         let mgr = SegmentManager::new("t", None);
         let ids: Vec<i64> = (1..=10).collect();
         mgr.add_tombstones(&ids, 1);
-        let snapshot = mgr.tombstone_set_arc();
+        let snapshot = mgr.tombstone_set();
         mgr.add_tombstones(&[3], 5);
 
-        let applied: Vec<(i64, u64)> = (1..=4).map(|rid| (rid, snapshot[&rid])).collect();
+        let applied: Vec<(i64, u64)> = (1..=4)
+            .map(|rid| (rid, snapshot.get(&rid).unwrap()))
+            .collect();
         mgr.remove_applied_tombstones(&applied);
-        let rows: KeySet<i64> = [5, 99].into_iter().chain(200..200 + extra).collect();
+        let rows: Vec<i64> = [5, 99].into_iter().chain(200..200 + extra).collect();
         mgr.remove_tombstones_for_rows(&rows);
 
         let mut expected = vec![(3, 5)];
         expected.extend((6..=10).map(|rid| (rid, 1)));
         assert_eq!(tombstones_of(&mgr), expected, "with {extra} extra targets");
-        let mut old: Vec<(i64, u64)> = snapshot.iter().map(|(&r, &s)| (r, s)).collect();
+        let mut old: Vec<(i64, u64)> = snapshot.iter().collect();
         old.sort_unstable();
         assert_eq!(old, ids.iter().map(|&r| (r, 1)).collect::<Vec<_>>());
     }
@@ -814,7 +788,7 @@ fn test_segment_manager_clear() {
     assert_eq!(mgr.segment_count(), 1);
     mgr.clear();
     assert_eq!(mgr.segment_count(), 0);
-    assert!(mgr.tombstone_set_arc().is_empty());
+    assert!(mgr.tombstone_set().is_empty());
 }
 
 static EVICTION_EPOCH_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -865,6 +839,26 @@ fn visible_positions(mgr: &SegmentManager, id: u64) -> Vec<usize> {
     (0..cs.volume.meta.row_count)
         .filter(|&i| cs.is_visible(i))
         .collect()
+}
+
+#[test]
+fn ids_are_looked_for_in_an_undecided_volume_without_ordering_it() {
+    let mgr = SegmentManager::new("t", None);
+    let unordered = ColdSegment {
+        volume: volume_of(&[9, 5, 7]),
+        ..segment_holding(&[1, 2, 3], Some(&[1]))
+    };
+    let segments = [
+        (1, segment_holding(&[1, 2], None)),
+        (2, undecided(unordered)),
+    ];
+    *mgr.segments.write() = Arc::new(segments.into_iter().collect());
+    let missing = |ids: &[i64]| mgr.first_in_no_volume(ids.iter().copied());
+    assert_eq!(missing(&[9, 2, 7]), None);
+    assert_eq!(missing(&[9, 6, 2, 3]), Some(3));
+    assert_eq!(missing(&[7, 5]), Some(5), "5 has only a dead copy");
+    let segments = mgr.segments_raw();
+    assert!(segments[&2].volume.meta.row_order.get().is_none());
 }
 
 #[test]
@@ -1077,7 +1071,7 @@ fn a_manifest_keeps_file_identities_and_its_dead_copies() {
     m.add_segment(meta_for_ids(2, &[4, 5]));
     m.identities.insert(1, identity);
     m.dead_copies.insert(1, Arc::from(vec![0u32, 2]));
-    let bytes = m.serialize(&KeyMap::default()).unwrap();
+    let bytes = m.serialize(&TombstoneSet::default()).unwrap();
     assert_eq!(&bytes[4..8], &MANIFEST_VERSION.to_le_bytes());
     let back = TableManifest::deserialize(&bytes).unwrap().manifest;
     assert_eq!(back.identities.get(&1), Some(&identity));
@@ -1094,7 +1088,7 @@ fn a_v8_manifest_reads_without_a_table_id() {
     let mut m = TableManifest::new("t");
     m.table_id = TableId::from_bits(5);
     m.add_segment(meta_for_ids(1, &[1, 2, 3]));
-    let bytes = m.serialize(&KeyMap::default()).unwrap();
+    let bytes = m.serialize(&TombstoneSet::default()).unwrap();
     // The id follows the header and the name
     let at = 4 + 4 + 8 + 8 + 4 + 1;
     let mut v8 = bytes[..at].to_vec();
@@ -1111,7 +1105,7 @@ fn a_v8_manifest_reads_without_a_table_id() {
 fn a_v8_entry_skips_fields_a_later_writer_appended() {
     let mut m = TableManifest::new("t");
     m.add_segment(meta_for_ids(1, &[1, 2, 3]));
-    let bytes = m.serialize(&KeyMap::default()).unwrap();
+    let bytes = m.serialize(&TombstoneSet::default()).unwrap();
     // The entry length sits after the header, the name, the table id
     // and the count
     let at = 4 + 4 + 8 + 8 + 4 + 1 + 16 + 4;
@@ -1129,7 +1123,7 @@ fn a_v8_entry_skips_fields_a_later_writer_appended() {
 fn a_manifest_newer_than_this_build_or_with_a_v7_checksum_is_refused() {
     let mut m = TableManifest::new("t");
     m.add_segment(meta_for_ids(1, &[1, 2, 3]));
-    let bytes = m.serialize(&KeyMap::default()).unwrap();
+    let bytes = m.serialize(&TombstoneSet::default()).unwrap();
     let mut payload = bytes[..bytes.len() - 4].to_vec();
     payload[4..8].copy_from_slice(&(MANIFEST_VERSION + 1).to_le_bytes());
     let crc = crc32c::crc32c(&payload);
@@ -1336,6 +1330,67 @@ fn a_seal_registration_sorts_no_permutation_for_an_older_volume() {
         mgr.segments_raw()[&1].volume.meta.row_order.get().is_none(),
         "the older volume's order is left undecided"
     );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_read_by_key_finds_a_volumes_order_without_the_manifest_lock() {
+    use crate::storage::failpoints::volume::when_row_order_is_asked;
+    let mgr = Arc::new(SegmentManager::new("row_order_unlocked", None));
+    let older: Vec<i64> = (1..=300).rev().collect();
+    let dir = tempfile::tempdir().unwrap();
+    let reopened = reopened_volume_of(dir.path(), 1, &older);
+    mgr.register_segment(1, reopened, meta_for_ids(1, &older), None)
+        .unwrap();
+    let newer: Vec<i64> = (100..=110).collect();
+    assert!(register_prepared(&mgr, 2, &newer));
+    let read = |id: i64| {
+        let mut rows = crate::core::RowVec::new();
+        let cut = crate::storage::mvcc::registry::CommitCut::every();
+        mgr.get_cold_rows_normalized([id], None, &cut, &mut rows)
+            .unwrap();
+        rows.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+    };
+    let known = || mgr.segments_raw()[&1].volume.meta.row_order.get().is_some();
+    assert_eq!(read(105), [105]);
+    assert!(!known(), "a row the newer volume holds asks no older one");
+    let unlocked = Arc::new(parking_lot::Mutex::new(None));
+    let (seen, asked) = (Arc::clone(&unlocked), Arc::clone(&mgr));
+    when_row_order_is_asked(move || {
+        *seen.lock() = Some(asked.manifest.try_write().is_some());
+    });
+    assert_eq!(read(200), [200]);
+    assert_eq!(*unlocked.lock(), Some(true));
+    assert!(known());
+    assert_eq!(read(201), [201]);
+    assert!(read(301).is_empty());
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_read_by_key_lists_the_volume_added_after_it_made_room() {
+    use crate::storage::failpoints::volume::after_many_volumes_room_made;
+    let mgr = Arc::new(SegmentManager::new("volume_added_after_room", None));
+    let add = |mgr: &SegmentManager, id: i64| {
+        mgr.register_segment(
+            id as u64,
+            volume_of(&[id]),
+            meta_for_ids(id as u64, &[id]),
+            None,
+        )
+        .unwrap();
+    };
+    for id in 1..=18 {
+        add(&mgr, id);
+    }
+    let added = Arc::clone(&mgr);
+    after_many_volumes_room_made(move || add(&added, 19));
+    let mut rows = crate::core::RowVec::new();
+    let cut = crate::storage::mvcc::registry::CommitCut::every();
+    mgr.get_cold_rows_normalized([1, 18, 19, 20], None, &cut, &mut rows)
+        .unwrap();
+    let read: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+    assert_eq!(read, [1, 18, 19]);
 }
 
 /// Two segments, and a preparation for ids 50 to 60 made before the

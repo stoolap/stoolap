@@ -372,20 +372,17 @@ fn search_cost(n: usize) -> usize {
 /// Visible copies in `segments` of the ids `tombstones` holds. A segment no
 /// tombstone falls in by its `bounds` (sorted by segment id) is skipped, one
 /// whose order is decided is searched when that is cheaper, any other is
-/// walked; no order is decided. Tombstones too many, or a map too sparse, to
-/// search or sort out cheaper walk them all
+/// walked; no order is decided. Tombstones too many to search or sort out
+/// cheaper walk them all
 pub(super) fn tombstoned_visible(
     segments: &KeyMap<u64, ColdSegment>,
-    tombstones: &KeyMap<i64, u64>,
+    tombstones: &TombstoneSet,
     bounds: &[(u64, i64, i64)],
 ) -> usize {
     let rows: usize = segments.values().map(|cs| cs.volume.meta.row_count).sum();
     let widest = segments.values().map(|cs| cs.volume.meta.row_count).max();
-    // A pass over the keys visits every slot, so it costs the capacity
-    let pass = tombstones.capacity();
-    let search = tombstones
-        .len()
-        .saturating_mul(search_cost(widest.unwrap_or(0)));
+    let pass = tombstones.len();
+    let search = pass.saturating_mul(search_cost(widest.unwrap_or(0)));
     let narrow = pass.saturating_mul(segments.len()).saturating_add(search) <= rows;
     let range_of = |id: &u64| {
         let k = bounds
@@ -400,7 +397,10 @@ pub(super) fn tombstoned_visible(
     let mut hits = 0;
     for (id, cs) in segments.iter() {
         if let Some((lo, hi)) = narrow.then(|| range_of(id)).flatten() {
-            let in_range = || tombstones.keys().filter(move |t| (lo..=hi).contains(*t));
+            let in_range = || {
+                let ids = tombstones.iter().map(|(id, _)| id);
+                ids.filter(move |id| (lo..=hi).contains(id))
+            };
             let found = in_range().count();
             if found == 0 {
                 continue;
@@ -410,7 +410,7 @@ pub(super) fn tombstoned_visible(
             let searched = found.saturating_mul(search_cost(n)).saturating_add(pass);
             if vol.meta.row_order.get().is_some() && searched < n {
                 hits += in_range()
-                    .filter_map(|&t| vol.locate(t))
+                    .filter_map(|id| vol.locate(id))
                     .filter(|&i| cs.is_visible(i))
                     .count();
                 continue;
@@ -440,7 +440,7 @@ pub(super) fn tombstoned_visible(
 pub(super) fn same_as_walk(
     count: usize,
     segments: &KeyMap<u64, ColdSegment>,
-    tombstones: &KeyMap<i64, u64>,
+    tombstones: &TombstoneSet,
 ) -> bool {
     let walked: usize = segments
         .values()
@@ -456,7 +456,7 @@ pub(super) fn same_as_walk(
 }
 
 #[cfg(not(debug_assertions))]
-pub(super) fn same_as_walk(_: usize, _: &KeyMap<u64, ColdSegment>, _: &KeyMap<i64, u64>) -> bool {
+pub(super) fn same_as_walk(_: usize, _: &KeyMap<u64, ColdSegment>, _: &TombstoneSet) -> bool {
     true
 }
 

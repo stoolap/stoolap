@@ -25,8 +25,13 @@ enum Repr {
     Range { start: i64, len: usize },
     /// Ascending ids within 2^32 of the smallest, packed by blocks of 64
     Blocks(Box<Blocks>),
-    /// `base + offsets[pos]`: ids within 2^32 of the smallest, four bytes each
-    Offsets { base: i64, offsets: Vec<u32> },
+    /// `base + offsets[pos]`: ids within 2^32 of the smallest, four bytes
+    /// each; `span` is the largest offset
+    Offsets {
+        base: i64,
+        span: u32,
+        offsets: Vec<u32>,
+    },
     /// Any other ids, eight bytes each
     Full(Vec<i64>),
 }
@@ -45,9 +50,9 @@ impl From<Vec<i64>> for RowIds {
         let (min, max) = ids
             .iter()
             .fold((start, start), |(min, max), &id| (min.min(id), max.max(id)));
-        if u32::try_from(i128::from(max) - i128::from(min)).is_err() {
+        let Ok(span) = u32::try_from(i128::from(max) - i128::from(min)) else {
             return Self(Repr::Full(ids));
-        }
+        };
         let blocks = ids
             .windows(2)
             .all(|w| w[0] < w[1])
@@ -56,14 +61,22 @@ impl From<Vec<i64>> for RowIds {
             Some(blocks) if blocks.memory_size() < ids.len() * 4 => Self(Repr::Blocks(blocks)),
             _ => Self(Repr::Offsets {
                 base: min,
+                span,
                 offsets: ids.iter().map(|&id| (id - min) as u32).collect(),
             }),
         }
     }
 }
 
+/// What asking a hash table of row ids for one row costs, in the unit of
+/// `RowIds::search_cost`; both measured over 300,000 rows
+pub(crate) const LOOKUP_COST: usize = 4;
+
 /// Positions per block of `Blocks`
 const BLOCK: usize = 64;
+/// Bits a read of `data` has from the one it names on, whatever its place in
+/// its byte
+const READ_BITS: u64 = 57;
 /// Bits of a block header that hold where its offsets start in `data`
 const START_BITS: u32 = 26;
 
@@ -124,8 +137,8 @@ impl Blocks {
         (lo, start, (head >> (32 + START_BITS)) as u32)
     }
 
-    /// The bits from bit `at` of `data` on, at least 57 of them, to be masked
-    /// to a width of at most 32
+    /// The bits from bit `at` of `data` on, at least `READ_BITS` of them, to be
+    /// masked to a width of at most 32
     #[inline(always)]
     fn read(&self, at: u64) -> u64 {
         let mut word = [0u8; 8];
@@ -152,19 +165,26 @@ impl Blocks {
     }
 
     /// Unpacks `positions` a block at a time, the block's parts read once
-    fn copy_into(&self, positions: std::ops::Range<usize>, out: &mut Vec<i64>) {
+    fn copy_to(&self, positions: std::ops::Range<usize>, mut out: &mut [i64]) {
         assert!(positions.start <= positions.end && positions.end <= self.len);
-        out.reserve(positions.len());
         let mut pos = positions.start;
         while pos < positions.end {
             let (lo, start, width) = Self::parts(self.heads[pos / BLOCK], self.min);
             let end = (pos / BLOCK * BLOCK + BLOCK).min(positions.end);
             let (mask, step) = (!(u64::MAX << width), u64::from(width));
-            let first = start + (pos % BLOCK) as u64 * step;
-            out.extend(
-                (0..(end - pos) as u64).map(|k| lo + (self.read(first + k * step) & mask) as i64),
-            );
-            pos = end;
+            let mut first = start + (pos % BLOCK) as u64 * step;
+            let (ids, rest) = std::mem::take(&mut out).split_at_mut(end - pos);
+            // Each read has the bits of this many ids whole
+            let whole = READ_BITS / step.max(1);
+            for ids in ids.chunks_mut(whole as usize) {
+                let mut offsets = self.read(first);
+                for id in ids {
+                    *id = lo + (offsets & mask) as i64;
+                    offsets >>= step;
+                }
+                first += whole * step;
+            }
+            (pos, out) = (end, rest);
         }
     }
 
@@ -302,7 +322,7 @@ impl RowIds {
     #[inline(always)]
     pub fn at(&self, pos: usize) -> i64 {
         match &self.0 {
-            Repr::Offsets { base, offsets } => base + i64::from(offsets[pos]),
+            Repr::Offsets { base, offsets, .. } => base + i64::from(offsets[pos]),
             Repr::Blocks(blocks) => blocks.at(pos),
             Repr::Full(ids) => ids[pos],
             Repr::Range { start, len } => {
@@ -319,7 +339,7 @@ impl RowIds {
     pub fn get(&self, pos: usize) -> Option<i64> {
         match &self.0 {
             Repr::Range { start, len } => (pos < *len).then(|| start + pos as i64),
-            Repr::Offsets { base, offsets } => {
+            Repr::Offsets { base, offsets, .. } => {
                 offsets.get(pos).map(|&offset| base + i64::from(offset))
             }
             Repr::Blocks(blocks) => blocks.get(pos),
@@ -338,12 +358,19 @@ impl RowIds {
     /// The largest id held
     pub fn max(&self) -> Option<i64> {
         match &self.0 {
-            Repr::Range { .. } => self.last(),
-            Repr::Offsets { base, offsets } => {
-                offsets.iter().max().map(|&offset| base + i64::from(offset))
-            }
-            Repr::Blocks(blocks) => Some(blocks.max),
             Repr::Full(ids) => ids.iter().max().copied(),
+            _ => self.bounds().map(|(_, max)| max),
+        }
+    }
+
+    /// The smallest and the largest id, where the form knows them; not for
+    /// none and for ids over 2^32 apart
+    pub fn bounds(&self) -> Option<(i64, i64)> {
+        match &self.0 {
+            Repr::Range { start, .. } => Some((*start, self.last()?)),
+            Repr::Blocks(blocks) => Some((blocks.min, blocks.max)),
+            Repr::Offsets { base, span, .. } => Some((*base, base + i64::from(*span))),
+            Repr::Full(_) => None,
         }
     }
 
@@ -364,7 +391,7 @@ impl RowIds {
                     left: positions.len(),
                 }
             }
-            Repr::Offsets { base, offsets } => IterRepr::Offsets {
+            Repr::Offsets { base, offsets, .. } => IterRepr::Offsets {
                 base: *base,
                 offsets: offsets[positions].iter(),
             },
@@ -387,16 +414,27 @@ impl RowIds {
     /// Replaces `out` with the ids of `positions`, for a loop over a row
     /// group to index a plain array; panics past the end, as a slice does
     pub fn copy_into(&self, positions: std::ops::Range<usize>, out: &mut Vec<i64>) {
-        out.clear();
+        out.resize(positions.len(), 0);
+        self.copy_to(positions, out);
+    }
+
+    /// Fills `out` with the ids of `positions`, as many as it is long
+    pub(crate) fn copy_to(&self, positions: std::ops::Range<usize>, out: &mut [i64]) {
+        assert_eq!(positions.len(), out.len());
         match &self.0 {
-            Repr::Range { .. } => out.extend(self.iter_range(positions)),
-            Repr::Offsets { base, offsets } => out.extend(
-                offsets[positions]
-                    .iter()
-                    .map(|&offset| base + i64::from(offset)),
-            ),
-            Repr::Blocks(blocks) => blocks.copy_into(positions, out),
-            Repr::Full(ids) => out.extend_from_slice(&ids[positions]),
+            Repr::Range { start, len } => {
+                assert!(positions.end <= *len);
+                for (id, at) in out.iter_mut().zip(positions) {
+                    *id = start.wrapping_add(at as i64);
+                }
+            }
+            Repr::Offsets { base, offsets, .. } => {
+                for (id, &offset) in out.iter_mut().zip(&offsets[positions]) {
+                    *id = base + i64::from(offset);
+                }
+            }
+            Repr::Blocks(blocks) => blocks.copy_to(positions, out),
+            Repr::Full(ids) => out.copy_from_slice(&ids[positions]),
         }
     }
 
@@ -433,6 +471,29 @@ impl RowIds {
         }
     }
 
+    /// What finding the position of one id costs, in the unit of
+    /// `LOOKUP_COST`: a subtraction in a range, a few blocks' reads around
+    /// a guess in packed ids, a binary search in the others. Each id is
+    /// taken from the hash table and hidden on its own, more than a lookup
+    pub(crate) fn search_cost(&self) -> usize {
+        match &self.0 {
+            Repr::Range { .. } => 2 * LOOKUP_COST,
+            Repr::Blocks(_) => 5 * LOOKUP_COST,
+            Repr::Offsets { .. } | Repr::Full(_) => {
+                (usize::BITS - self.len().leading_zeros()) as usize * LOOKUP_COST
+            }
+        }
+    }
+
+    /// What reading each row's bit from the marks of hidden ids costs, in the
+    /// unit of `LOOKUP_COST`: a range takes 64 bits at once
+    pub(crate) fn marks_cost(&self) -> usize {
+        match &self.0 {
+            Repr::Range { .. } => 0,
+            _ => 1,
+        }
+    }
+
     /// The position of `id` in ids that ascend
     pub fn search_ascending(&self, id: i64) -> Option<usize> {
         match &self.0 {
@@ -440,7 +501,7 @@ impl RowIds {
                 let pos = usize::try_from(id.checked_sub(*start)?).ok()?;
                 (pos < *len).then_some(pos)
             }
-            Repr::Offsets { base, offsets } => {
+            Repr::Offsets { base, offsets, .. } => {
                 let offset = u32::try_from(id.checked_sub(*base)?).ok()?;
                 if offset > *offsets.last()? {
                     return None;
@@ -466,7 +527,7 @@ impl RowIds {
                 let from = i128::from(id) - i128::from(*start);
                 (from.clamp(positions.start as i128, positions.end as i128)) as usize
             }
-            Repr::Offsets { base, offsets } => {
+            Repr::Offsets { base, offsets, .. } => {
                 let below = &offsets[positions.clone()];
                 let found = match u32::try_from(i128::from(id) - i128::from(*base)) {
                     Ok(offset) => below.partition_point(|&o| o < offset),
@@ -747,6 +808,20 @@ mod tests {
         let mut group = GroupRowIds::default();
         group.load(&ids, 65..4_000);
         assert_eq!(group.at(3_999), expected[3_999]);
+    }
+
+    #[test]
+    fn packed_ids_of_every_width_are_copied_from_any_position() {
+        // A block of 64 ids 2^gap apart takes gap + 6 bits an id
+        for gap in 1..23 {
+            let expected: Vec<i64> = (0..200).map(|k| -7 + (k << gap)).collect();
+            let ids = RowIds::from(expected.clone());
+            assert!(ids.memory_size() < expected.len() * 4, "gap {gap}");
+            for positions in [0..200, 63..130, 64..128, 70..75, 191..200, 9..9] {
+                let copied = ids.to_vec(positions.clone());
+                assert_eq!(copied, expected[positions], "gap {gap}");
+            }
+        }
     }
 
     #[test]

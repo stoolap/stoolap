@@ -38,12 +38,15 @@ mod lookup;
 mod persistence;
 mod publication;
 mod residency;
+mod tombstone_set;
 mod tombstones;
 mod visibility;
 
 pub use persistence::{sync_table_directories, table_dir_named, StoredManifest};
 pub use publication::{PreparedRegistration, PreparedReplacement, ReplacementParts};
 pub(crate) use publication::{SealRegistration, SealedEntry};
+pub use tombstone_set::TombstoneSet;
+use tombstone_set::Tombstones;
 use visibility::{same_as_walk, tombstoned_visible, visible_positions};
 
 /// The pending tombstones a read sees: those of the transaction `txn_id`
@@ -324,7 +327,7 @@ fn clear_dead(bits: &mut [u64], dead: &[u32]) {
 pub type BoundedColdSnapshot = (
     Vec<(u64, i64, i64)>,
     Arc<KeyMap<u64, ColdSegment>>,
-    Arc<KeyMap<i64, u64>>,
+    TombstoneSet,
 );
 
 /// Whether a reader sees the commit with the given sequence
@@ -335,7 +338,7 @@ pub(crate) type SeesCommit<'a> = &'a dyn Fn(u64) -> bool;
 pub struct ColdSnapshot {
     pub seg_ids: smallvec::SmallVec<[u64; 4]>,
     pub segs: Arc<KeyMap<u64, ColdSegment>>,
-    pub ts: Arc<KeyMap<i64, u64>>,
+    pub ts: TombstoneSet,
 }
 
 impl ColdSnapshot {
@@ -600,7 +603,7 @@ pub struct StatementSnapshot {
     pub seg_ids_newest_first: Vec<u64>,
     pub segs: Arc<KeyMap<u64, ColdSegment>>,
     /// Committed tombstones as of capture.
-    pub tombstones: Arc<KeyMap<i64, u64>>,
+    pub tombstones: TombstoneSet,
     /// Whether a captured volume is cold, read with `segs` under one guard
     pub has_cold: bool,
     loads: std::cell::RefCell<StatementLoads>,
@@ -882,13 +885,12 @@ pub struct SegmentManager {
     /// Set under `persisting` once the table is dropped and its manifest
     /// removed: a persist that still holds the manager writes nothing
     retired: std::sync::atomic::AtomicBool,
-    /// Committed tombstone map: cold row_id → commit_seq (when the tombstone was created).
-    /// Built from manifest tombstones on startup, updated at commit time.
-    /// Wrapped in Arc for cheap O(1) reads — most callers only need to check
-    /// membership, not mutate. Writers swap the Arc on mutation.
+    /// Committed tombstones: cold row_id → commit_seq (when the tombstone was created).
+    /// Built from manifest tombstones on startup, appended to at commit time;
+    /// a reader takes a `TombstoneSet` under the lock and reads it without.
     /// The commit_seq enables snapshot isolation: a snapshot sees a tombstone
     /// only when its commit was complete as the snapshot began.
-    tombstones: RwLock<Arc<KeyMap<i64, u64>>>,
+    tombstones: RwLock<Tombstones>,
     /// Per-transaction pending tombstones: txn_id → list of cold row_ids to tombstone.
     /// Applied to the shared tombstone set on commit, discarded on rollback.
     /// This lives on the SegmentManager (not SegmentedTable) because the commit
@@ -975,7 +977,7 @@ impl SegmentManager {
             reloading: parking_lot::Mutex::new(()),
             persisting: parking_lot::Mutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
-            tombstones: RwLock::new(Arc::new(KeyMap::default())),
+            tombstones: RwLock::new(Tombstones::default()),
             schema_generation: std::sync::atomic::AtomicU64::new(0),
             definition_epoch: std::sync::atomic::AtomicU64::new(0),
             pending_txn_tombstones: RwLock::new(KeyMap::default()),
@@ -1014,8 +1016,8 @@ impl SegmentManager {
         } = stored;
         let table_name = manifest.table_name.clone();
         let table_id = (manifest.table_id).map_or_else(std::sync::OnceLock::new, Into::into);
-        let tombstone_map: KeyMap<i64, u64> = tombstones.into_iter().collect();
-        let trusted = tombstone_map.is_empty();
+        let tombstones: Tombstones = tombstones.into_iter().collect();
+        let trusted = tombstones.is_empty();
         Self {
             table_name: RwLock::new(table_name),
             manifest: RwLock::new(manifest),
@@ -1032,7 +1034,7 @@ impl SegmentManager {
             reloading: parking_lot::Mutex::new(()),
             persisting: parking_lot::Mutex::new(()),
             retired: std::sync::atomic::AtomicBool::new(false),
-            tombstones: RwLock::new(Arc::new(tombstone_map)),
+            tombstones: RwLock::new(tombstones),
             schema_generation: std::sync::atomic::AtomicU64::new(0),
             definition_epoch: std::sync::atomic::AtomicU64::new(0),
             pending_txn_tombstones: RwLock::new(KeyMap::default()),
@@ -1250,7 +1252,7 @@ impl SegmentManager {
                 self.has_cold.load(std::sync::atomic::Ordering::Relaxed),
             )
         };
-        let tombstones = Arc::clone(&*self.tombstones.read());
+        let tombstones = self.tombstones.read().snapshot();
         drop(manifest);
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::storage::failpoints::volume::statement_captured();
@@ -1308,7 +1310,7 @@ impl SegmentManager {
             .map(|m| m.segment_id)
             .collect();
         let segs = Arc::clone(&*self.segments.read());
-        let ts = Arc::clone(&*self.tombstones.read());
+        let ts = self.tombstones.read().snapshot();
         drop(manifest);
         ColdSnapshot { seg_ids, segs, ts }
     }
@@ -1322,7 +1324,7 @@ impl SegmentManager {
             .map(|m| (m.segment_id, m.min_row_id, m.max_row_id))
             .collect();
         let segs = Arc::clone(&*self.segments.read());
-        let ts = Arc::clone(&*self.tombstones.read());
+        let ts = self.tombstones.read().snapshot();
         drop(manifest);
         (bounds, segs, ts)
     }
@@ -1706,7 +1708,7 @@ impl SegmentManager {
         let done_before = self.cleanups_done.load(Acquire);
         // Tombstones first: they are removed only after the segment change
         // that takes their rows away is published
-        let tombstones = Arc::clone(&*self.tombstones.read());
+        let tombstones = self.tombstones.read().snapshot();
         #[cfg(feature = "test-failpoints")]
         crate::storage::failpoints::volume::between_count_captures_reached();
         let segments = Arc::clone(&*self.segments.read());

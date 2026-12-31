@@ -255,7 +255,7 @@ fn check_statement_keys(
                 // A row a commit not yet visible deleted holds the key until
                 // it is: its writer is the key's holder
                 match snapshot.tombstones.get(&holder) {
-                    Some(&seq) => match registry.committing_at(seq as i64) {
+                    Some(seq) => match registry.committing_at(seq as i64) {
                         Some(writer) => {
                             return Err(cold_holder_conflict(&mgr.table_name(), holder, writer));
                         }
@@ -853,7 +853,7 @@ impl EngineOperations {
             {
                 // A row a commit not yet visible deleted holds the key until
                 // it is: its writer is the key's holder
-                if let Some(&seq) = snapshot.tombstones.get(&cold_rid) {
+                if let Some(seq) = snapshot.tombstones.get(&cold_rid) {
                     match self.registry.committing_at(seq as i64) {
                         Some(writer) => {
                             return Err(cold_holder_conflict(&mgr.table_name(), cold_rid, writer));

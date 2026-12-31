@@ -252,7 +252,7 @@ impl MVCCEngine {
                 // go before any volume is read: a seal holds the table's
                 // fence while it waits for the manifest, and DML waits on
                 // the fence
-                let ts = mgr.tombstone_set_arc();
+                let ts = mgr.tombstone_set();
                 let oversized_threshold = target_volume_rows * 3 / 2;
 
                 // (segment id, row count, whether size or tombstones already
@@ -295,7 +295,7 @@ impl MVCCEngine {
                             && segs.get(&seg.segment_id).is_some_and(|cs| {
                                 cs.volume.meta.row_ids.iter().any(|rid| {
                                     ts.get(&rid)
-                                        .is_some_and(|&commit_seq| commit_seq < planned_limit)
+                                        .is_some_and(|commit_seq| commit_seq < planned_limit)
                                 })
                             });
                         // Copies that never got authority are dropped by a
@@ -502,7 +502,7 @@ impl MVCCEngine {
                 // segments with them, to find the copies outside the batch
                 let (ts, segs_then) = {
                     let _ddl = self.ddl_guard();
-                    let ts = mgr.tombstone_set_arc();
+                    let ts = mgr.tombstone_set();
                     #[cfg(feature = "test-failpoints")]
                     crate::storage::failpoints::volume::compaction_tombstones_taken(
                         self.ddl.serial.is_locked(),
@@ -1194,13 +1194,12 @@ pub(super) fn compaction_chunk_rows(target_volume_rows: usize) -> usize {
 /// The commit_seq of a row's tombstone when a compaction may apply it: one
 /// committed below the maintenance limit
 pub(super) fn applied_commit_seq(
-    tombstones: &KeyMap<i64, u64>,
+    tombstones: &crate::storage::volume::manifest::TombstoneSet,
     row_id: i64,
     limit: u64,
 ) -> Option<u64> {
     tombstones
         .get(&row_id)
-        .copied()
         .filter(|&commit_seq| commit_seq < limit)
 }
 

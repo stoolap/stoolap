@@ -42,6 +42,7 @@ use crate::storage::mvcc::version_store::EVERY_WRITE;
 use crate::storage::mvcc::version_store::{unique_beside_key, unique_error};
 use crate::storage::mvcc::RowVersion;
 use crate::storage::mvcc::{TransactionVersionStore, TxnTableStore, VersionStore};
+use crate::storage::traits::table::KeyPast;
 use crate::storage::traits::{
     row_setter, FoundVersions, Index, IndexJudge, InsertCheck, PlannedUpdate, QueryResult,
     RowSetter, ScanAccess, Scanner, SetRow, Table, VersionMark,

@@ -1655,7 +1655,7 @@ impl MVCCEngine {
             for seg in &mgr.manifest().segments {
                 floor = floor.max(seg.seal_seq);
             }
-            for &seq in mgr.tombstone_set_arc().values() {
+            for (_, seq) in mgr.tombstone_set().iter() {
                 floor = floor.max(seq);
             }
         }

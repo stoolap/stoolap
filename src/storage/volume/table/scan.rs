@@ -105,9 +105,10 @@ impl SegmentedTable {
                 .check_schema_generation(self.schema_generation)?;
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::storage::failpoints::volume::cold_volumes_taken();
-            let tombstones_arc = &view.ts;
             self.segment_mgr
                 .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
+            let hidden = HiddenRows::new(view.ts.clone(), hot_skip);
+            let sees = cut.shows_each(self.view.as_ref());
 
             let mut collected = 0usize;
             let mut cold_skipped = 0usize;
@@ -152,62 +153,68 @@ impl SegmentedTable {
                 let mut reader = super::writer::RowReader::new(Arc::clone(vol));
                 let row_ids = vol.row_ids()?;
                 let indexed = walk.is_some();
+                let named = indexed || positions.is_some();
                 let mut served = 0u64;
                 let (mut listed, mut plain) = (0usize, start);
-                // The walk or the positions name the rows; else every position
-                // of the range in turn
-                let mut next_position = move || -> Result<Option<usize>> {
-                    if let Some(walk) = walk.as_mut() {
-                        walk.next_position().map_err(side_read_failed)
+                let mut window = ShownWindow::default();
+                // The walk or the positions name the rows one by one; else the
+                // runs of the range not hidden, asked for some at a time
+                let mut next_run = |wanted: usize| -> Result<Option<std::ops::Range<usize>>> {
+                    let next = if let Some(walk) = walk.as_mut() {
+                        walk.next_position().map_err(side_read_failed)?
                     } else if let Some(positions) = positions.as_ref() {
-                        let next = positions.get(listed).copied();
                         listed += 1;
-                        Ok(next)
-                    } else if plain < end {
-                        plain += 1;
-                        Ok(Some(plain - 1))
+                        positions.get(listed - 1).copied()
                     } else {
-                        Ok(None)
+                        return window.next_run(&mut plain, end, wanted, |window, rows| {
+                            deadline.charge(DeadlineSite::StorageRead, rows.len())?;
+                            window.ask((&hidden, sees), row_ids, rows);
+                            Ok(())
+                        });
+                    };
+                    if next.is_some() {
+                        deadline.charge(DeadlineSite::StorageRead, 1)?;
                     }
+                    Ok(next.map(|i| i..i + 1))
                 };
-
-                while let Some(i) = next_position()? {
-                    deadline.charge(DeadlineSite::StorageRead, 1)?;
-                    let row_id = row_ids.at(i);
-                    if !self.shows_cold_row(cs, i, row_id, tombstones_arc, &hot_skip, &cut) {
-                        continue;
-                    }
-                    // For rows with a WHERE clause, we must evaluate the filter
-                    // even during the skip phase to get correct offset counting.
-                    if where_expr.is_some() {
-                        let row = reader.row(i, &cs.mapping)?;
-                        if let Some(expr) = where_expr
-                            && !passes(expr, fallible, &row)?
-                        {
+                while let Some(run) = next_run(remaining - collected)? {
+                    for i in run {
+                        let row_id = row_ids.at(i);
+                        if !cs.is_visible(i) || named && hidden.hides(row_id, sees) {
                             continue;
                         }
-                        // Skip without storing if still in offset range
-                        if cold_skipped < cold_skip {
-                            cold_skipped += 1;
-                        } else {
-                            result.push((row_id, row));
-                        }
-                    } else {
-                        // No WHERE: skip without materializing the row
-                        if cold_skipped < cold_skip {
-                            cold_skipped += 1;
-                        } else {
+                        // For rows with a WHERE clause, we must evaluate the filter
+                        // even during the skip phase to get correct offset counting.
+                        if where_expr.is_some() {
                             let row = reader.row(i, &cs.mapping)?;
-                            result.push((row_id, row));
+                            if let Some(expr) = where_expr
+                                && !passes(expr, fallible, &row)?
+                            {
+                                continue;
+                            }
+                            // Skip without storing if still in offset range
+                            if cold_skipped < cold_skip {
+                                cold_skipped += 1;
+                            } else {
+                                result.push((row_id, row));
+                            }
+                        } else {
+                            // No WHERE: skip without materializing the row
+                            if cold_skipped < cold_skip {
+                                cold_skipped += 1;
+                            } else {
+                                let row = reader.row(i, &cs.mapping)?;
+                                result.push((row_id, row));
+                            }
                         }
-                    }
-                    if indexed {
-                        served += 1;
-                    }
-                    collected += 1;
-                    if collected >= remaining {
-                        super::secondary::READS.count(&super::secondary::READS.rows, served);
-                        break 'outer;
+                        if indexed {
+                            served += 1;
+                        }
+                        collected += 1;
+                        if collected >= remaining {
+                            super::secondary::READS.count(&super::secondary::READS.rows, served);
+                            break 'outer;
+                        }
                     }
                 }
                 super::secondary::READS.count(&super::secondary::READS.rows, served);
@@ -296,7 +303,7 @@ impl SegmentedTable {
             self.segment_mgr
                 .insert_pending_tombstones_into(self.pending(), &mut skip);
 
-            let Some(cold) = self.count_cold_rows(&skip, generation, &cut, deadline)? else {
+            let Some(cold) = self.count_cold_rows(skip, generation, &cut, deadline)? else {
                 return Ok(None);
             };
             Ok(Some(cold + hot_rows.len()))
@@ -307,7 +314,7 @@ impl SegmentedTable {
     /// the volumes' row ids; None when a seal moved past `generation`
     fn count_cold_rows(
         &self,
-        hot_skip: &KeySet<i64>,
+        hot_skip: KeySet<i64>,
         generation: u64,
         cut: &CommitCut,
         deadline: Deadline,
@@ -325,10 +332,10 @@ impl SegmentedTable {
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::storage::failpoints::volume::cold_volumes_taken();
 
-        let tombstones = &view.ts;
         let volumes: Vec<_> = view.volumes().collect();
+        let hidden = Self::hidden_in(view.ts.clone(), hot_skip, volumes.iter().map(|&(_, cs)| cs));
         let count_volume = |(_, cs): &(u64, &super::manifest::ColdSegment)| -> Result<usize> {
-            let shown_rows = ShownRows(self.shown_rows(cs, tombstones, hot_skip, cut, deadline)?);
+            let shown_rows = ShownRows(self.shown_rows(cs, &hidden, cut, deadline)?);
             let mut shown = 0;
             for rows in row_groups(0..cs.volume.row_ids()?.len()) {
                 deadline.charge(DeadlineSite::StorageRead, rows.len())?;
@@ -371,9 +378,9 @@ impl SegmentedTable {
         }
 
         // Build hot_skip from hot row_ids + pending tombstones.
-        // Committed tombstones are kept as a shared Arc (no clone).
+        // Committed tombstones are kept as a shared set (no clone).
         let volumes = self.born_volumes(self.segment_mgr.get_volumes_newest_first()?, &cut);
-        let tombstones_arc = self.segment_mgr.tombstone_set_arc();
+        let tombstones = self.segment_mgr.tombstone_set();
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::storage::failpoints::volume::merged_read_collected();
         if self.seal_moved(generation) {
@@ -396,14 +403,14 @@ impl SegmentedTable {
                     let end = (start + CHARGE_BEAT).min(row_ids.len());
                     deadline.charge(DeadlineSite::StorageRead, end - start)?;
                     for (i, id) in (start..).zip(row_ids.iter_range(start..end)) {
-                        if self.shows_cold_row(cs, i, id, &tombstones_arc, &hot_skip, &cut) {
+                        if self.shows_cold_row(cs, i, id, &tombstones, &hot_skip, &cut) {
                             ids.push(id);
                         }
                     }
                 }
             } else {
                 for (i, id) in vol.row_ids()?.iter().enumerate() {
-                    if self.shows_cold_row(cs, i, id, &tombstones_arc, &hot_skip, &cut) {
+                    if self.shows_cold_row(cs, i, id, &tombstones, &hot_skip, &cut) {
                         ids.push(id);
                     }
                 }
@@ -433,7 +440,7 @@ impl SegmentedTable {
         &self,
         (seg_id, cs): &(u64, super::manifest::ColdSegment),
         (col_idx, partition_value, default_val): (usize, &Value, &Value),
-        (tombstones, hot_skip, cut): (&KeyMap<i64, u64>, &KeySet<i64>, &CommitCut),
+        (tombstones, hot_skip, cut): (&TombstoneSet, &KeySet<i64>, &CommitCut),
         result: &mut RowVec,
         deadline: Deadline,
     ) -> Result<()> {
@@ -591,7 +598,7 @@ impl SegmentedTable {
 
         let default_val = self.column_default(col_idx);
         let key = (col_idx, partition_value, &default_val);
-        let skip = (&*tombstones_arc, &hot_skip, &cut);
+        let skip = (&tombstones_arc, &hot_skip, &cut);
         for volume in volumes.iter() {
             self.partition_rows_of::<TIMED>(volume, key, skip, &mut result, deadline)?;
         }
@@ -722,11 +729,9 @@ impl SegmentedTable {
             return Ok(Some(Vec::new()));
         }
 
-        // Committed tombstones are kept as a shared Arc (no clone).
-        let tombstones_arc = &view.ts;
-
-        // hot_skip is shared across all scanners via Arc — no clone per volume.
-        let hot_skip_arc = Arc::new(hot_skip);
+        // Shared by the scanners of all volumes, no copy for each
+        let hidden = HiddenRows::new(view.ts.clone(), hot_skip);
+        let hidden = (!hidden.is_empty()).then(|| Arc::new(hidden));
 
         let asks = self.reach_asks(&comparisons)?;
         let mut scanners_reverse: Vec<Box<dyn Scanner>> = Vec::with_capacity(view.seg_ids.len());
@@ -736,7 +741,6 @@ impl SegmentedTable {
             let Some(reach) = self.volume_reach(cs, &asks)? else {
                 continue;
             };
-            #[cfg(feature = "test-failpoints")]
             let positioned = reach.walk.is_some() || reach.positions.is_some();
             // Load cold volume on demand after zone-map/bloom pruning.
             let loaded;
@@ -778,9 +782,13 @@ impl SegmentedTable {
             } else {
                 VolumeScanner::new(Arc::clone(vol), column_indices.to_vec(), None)
             }?;
-            // Each scanner gets the same small hot_skip Arc (no clone of hot IDs).
             // Inter-volume dedup is handled by the per-volume visibility bitmap.
-            scanner.set_skip_sets(Arc::clone(tombstones_arc), Arc::clone(&hot_skip_arc));
+            // A volume read by position takes no part in what marks save
+            let scanned = if positioned { 0 } else { end - start };
+            if let Some(hidden) = &hidden {
+                hidden.will_read(&vol.meta.row_ids, scanned);
+                scanner.set_hidden_rows(hidden);
+            }
             scanner.set_visibility_bitmap(cs.visible.clone());
             scanner.view = self.view.clone();
             scanner.cut = cut.clone();
@@ -1026,7 +1034,7 @@ impl SegmentedTable {
                             cs.is_visible(i)
                                 && !tombstones_ref
                                     .get(&row_id)
-                                    .is_some_and(|&seq| point.sees(seq as i64))
+                                    .is_some_and(|seq| point.sees(seq as i64))
                                 && !hot_skip_ref.contains(&row_id)
                         }
                         None => {
