@@ -70,7 +70,7 @@ gives:
 
 ### The first line
 
-It names the version, the commit, whether the build is a debug or a release build, its features and the connection string. The `features` list includes `test-failpoints` when the CLI was built with that feature. Check that the lists match before comparing two builds. Times mean something only from `"build":"release"`: a debug build runs many times slower. Quote the commit with any number you report from a run.
+It names the version, the commit, whether the build is a debug or a release build, its features and the connection string. The `features` list includes `test-failpoints` and `test-filedb` when the CLI was built with those features, respectively. Check that the lists match before comparing two builds. Times mean something only from `"build":"release"`: a debug build runs many times slower. Quote the commit with any number you report from a run.
 
 ### A statement's line
 
