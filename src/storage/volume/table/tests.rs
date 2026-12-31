@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::super::column::ColumnData;
 use super::super::secondary::tests::SERIAL;
 use super::super::side_index::SideIndexDef;
 use super::super::writer::VolumeBuilder;
 use super::top_k::{KeptRows, TopK};
 use super::*;
-use crate::core::SchemaBuilder;
+use crate::core::{Operator, SchemaBuilder};
 use std::path::{Path, PathBuf};
 
 use super::super::manifest::SegmentMeta;
@@ -48,6 +49,152 @@ fn shown_positions_begin_and_end_inside_a_word() {
     assert_eq!(shown(128..131), [130]);
     assert!(shown(131..192).is_empty());
     assert!(shown(192..192).is_empty());
+}
+
+/// Every list of one to three of `cells`
+fn short_lists<T: Copy>(cells: &[T]) -> Vec<Vec<T>> {
+    let mut lists: Vec<Vec<T>> = cells.iter().map(|&cell| vec![cell]).collect();
+    let mut from = 0;
+    for _ in 0..2 {
+        let until = lists.len();
+        for at in from..until {
+            for &cell in cells {
+                let mut longer = lists[at].clone();
+                longer.push(cell);
+                lists.push(longer);
+            }
+        }
+        from = until;
+    }
+    lists
+}
+
+/// Holds the zone map of every short column of `cells` against the rows'
+/// own rule: it proves a condition exactly when no cell is NULL or NaN and
+/// each passes, and never one that pruning rules out
+fn check_proof<T: Copy + PartialEq + std::fmt::Debug>(
+    cells: &[Option<T>],
+    is_nan: impl Fn(T) -> bool,
+    column: impl Fn(&[Option<T>]) -> ColumnData,
+    probe: impl Fn(T) -> Value,
+    passes: impl Fn(T, T, Operator) -> bool,
+) {
+    use Operator::{Eq, Gt, Gte, Like, Lt, Lte, Ne};
+    let (mut proved, mut refused) = (0, 0);
+    for list in short_lists(cells) {
+        let zone = column(&list).zone_map_for_range(0, list.len());
+        let nans = list.iter().flatten().any(|&cell| is_nan(cell));
+        for target in cells.iter().flatten().copied() {
+            let value = probe(target);
+            for op in [Eq, Ne, Gt, Gte, Lt, Lte, Like] {
+                let named = !matches!(op, Ne | Like);
+                let each = (list.iter()).all(|cell| cell.is_some_and(|c| passes(c, target, op)));
+                let proof = zone.all_pass(op, &value, nans);
+                assert_eq!(proof, named && !nans && each, "{list:?} {op:?} {target:?}");
+                let may = match op {
+                    Eq => zone.may_contain_eq(&value, nans),
+                    Gt | Gte => zone.may_contain_gte(&value, nans),
+                    Lt | Lte => zone.may_contain_lte(&value, nans),
+                    _ => true,
+                };
+                assert!(may || !proof, "pruned: {list:?} {op:?} {target:?}");
+                proved += usize::from(proof);
+                refused += usize::from(!proof);
+            }
+        }
+    }
+    assert!(proved > 100 && refused > 100, "{proved} {refused}");
+}
+
+#[test]
+fn a_zone_proves_a_condition_exactly_when_each_of_its_rows_passes() {
+    let nulls = |list: &[Option<i64>]| list.iter().map(Option::is_none).collect::<Vec<_>>();
+    let words = |list: &[Option<i64>]| list.iter().map(|c| c.unwrap_or(0)).collect::<Vec<_>>();
+    check_proof(
+        &[
+            None,
+            Some(i64::MIN),
+            Some(-1),
+            Some(0),
+            Some(1),
+            Some(i64::MAX),
+        ],
+        |_| false,
+        |list| ColumnData::Int64 {
+            values: words(list),
+            nulls: nulls(list),
+        },
+        Value::Integer,
+        compare_i64,
+    );
+    // Stored times: nanoseconds between 1680 and 2254, microseconds outside
+    let (from, until) = (-9_151_488_000_000_000_000, 8_962_185_600_000_000_000);
+    check_proof(
+        &[
+            None,
+            Some(from - 5),
+            Some(from),
+            Some(0),
+            Some(until - 1),
+            Some(until + 5),
+        ],
+        |_| false,
+        |list| ColumnData::TimestampWords {
+            values: words(list),
+            nulls: nulls(list),
+        },
+        super::super::writer::timestamp_value,
+        compare_i64,
+    );
+    let floats = [
+        f64::NEG_INFINITY,
+        -1.0,
+        -0.0,
+        0.0,
+        1.0,
+        f64::INFINITY,
+        f64::NAN,
+    ];
+    let cells: Vec<Option<f64>> = floats.into_iter().map(Some).chain([None]).collect();
+    check_proof(
+        &cells,
+        f64::is_nan,
+        |list| ColumnData::Float64 {
+            values: list.iter().map(|c| c.unwrap_or(0.0)).collect(),
+            nulls: list.iter().map(Option::is_none).collect(),
+        },
+        Value::Float,
+        compare_f64,
+    );
+}
+
+#[test]
+fn bounds_prove_nothing_of_another_type_or_of_a_time_in_the_older_form() {
+    let integers = ColumnData::Int64 {
+        values: vec![1, 2],
+        nulls: vec![false, false],
+    };
+    let zone = integers.zone_map_for_range(0, 2);
+    assert!(zone.all_pass(Operator::Lte, &Value::Integer(5), false));
+    assert!(!zone.all_pass(Operator::Lte, &Value::Float(5.0), false));
+
+    let schema = SchemaBuilder::new("t")
+        .column("id", DataType::Integer, false, true)
+        .column("ts", DataType::Timestamp, true, false)
+        .build();
+    let time = |text| Value::Timestamp(crate::core::parse_timestamp(text).unwrap());
+    let mut builder = VolumeBuilder::with_capacity(&schema, 1);
+    let row = vec![Value::Integer(1), time("2024-01-01 00:00:00")];
+    builder.add_row(1, &Row::from_values(row));
+    let vol = builder.finish().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let older = super::super::io::write_volume_to_disk_v4(dir.path(), "t", 1, &vol).unwrap();
+    let older = super::super::io::read_volume_from_disk(&older).unwrap();
+    let later = time("2025-01-01 00:00:00");
+    assert!(vol.meta.all_pass(1, Operator::Lte, &later));
+    assert!(!older.meta.all_pass(1, Operator::Lte, &later));
+    // Its other columns' bounds hold
+    assert!(older.meta.all_pass(0, Operator::Gte, &Value::Integer(1)));
 }
 
 #[test]

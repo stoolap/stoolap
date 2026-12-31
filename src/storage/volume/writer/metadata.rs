@@ -17,7 +17,7 @@ use std::sync::Arc;
 use ahash::AHashMap;
 
 use crate::common::SmartString;
-use crate::core::{DataType, Value};
+use crate::core::{DataType, Operator, Value};
 
 use super::super::column::ZoneMap;
 use super::super::row_ids::RowIds;
@@ -391,6 +391,17 @@ impl VolumeMeta {
         let non_null = u64::from(zone.row_count.saturating_sub(zone.null_count));
         debug_assert!(non_null >= stats.non_null_count);
         Some(non_null.saturating_sub(stats.non_null_count))
+    }
+
+    /// Whether the volume's zone map shows that every row passes
+    /// `col op value`, see [`ZoneMap::all_pass`]; the bounds of a time
+    /// column in the older form are not trusted to hold every cell
+    pub(crate) fn all_pass(&self, col: usize, op: Operator, value: &Value) -> bool {
+        !self.legacy_timestamps.contains(&col)
+            && self
+                .zone_maps
+                .get(col)
+                .is_some_and(|zone| zone.all_pass(op, value, self.nan_count(col) != Some(0)))
     }
 
     /// Estimate the in-memory size of this metadata in bytes.

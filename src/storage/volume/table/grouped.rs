@@ -83,7 +83,8 @@ impl SegmentedTable {
             schema_col_idx: usize,
             op: crate::core::Operator,
             target: TypedTarget,
-            is_timestamp: bool,
+            // The target as the zone maps hold their bounds
+            probe: Value,
         }
 
         let mut preds: Vec<ResolvedPred> = Vec::with_capacity(comparisons.len());
@@ -121,11 +122,19 @@ impl SegmentedTable {
                 }
                 _ => return Ok(None), // unsupported type combination
             };
+            let probe = match &target {
+                TypedTarget::Int64(word) if col_type == DataType::Timestamp => {
+                    super::writer::timestamp_value(*word)
+                }
+                TypedTarget::Int64(v) => Value::Integer(*v),
+                TypedTarget::Float64(v) => Value::Float(*v),
+                TypedTarget::DictEq(s) => Value::Text(s.clone()),
+            };
             preds.push(ResolvedPred {
                 schema_col_idx: col_idx,
                 op: *op,
                 target,
-                is_timestamp: col_type == DataType::Timestamp,
+                probe,
             });
         }
 
@@ -263,12 +272,12 @@ impl SegmentedTable {
             let (tombstones_arc, volumes) = self.cold_volumes(false)?;
 
             // Physical-predicate and physical-aggregate structs used per volume.
-            struct PhysPred {
+            struct PhysPred<'p> {
                 phys_col: usize,
                 op: crate::core::Operator,
                 target: TypedTarget,
                 dict_id: Option<u32>, // resolved dict_id for DictEq (per-volume)
-                is_timestamp: bool,
+                probe: &'p Value,
             }
             // Two columns of a volume compared, by their physical places
             struct PhysPair {
@@ -334,7 +343,7 @@ impl SegmentedTable {
             }
             // Whether row `i` of `col` passes the predicate
             #[inline(always)]
-            fn pred_passes(pp: &PhysPred, col: &super::column::ColumnData, i: usize) -> bool {
+            fn pred_passes(pp: &PhysPred<'_>, col: &super::column::ColumnData, i: usize) -> bool {
                 !col.is_null(i)
                     && match &pp.target {
                         TypedTarget::Int64(target) => compare_i64(col.get_i64(i), *target, pp.op),
@@ -343,22 +352,6 @@ impl SegmentedTable {
                             col.get_dict_id(i) == pp.dict_id.unwrap_or(u32::MAX)
                         }
                     }
-            }
-            // Build a zone-map probe Value from a TypedTarget.
-            // Timestamps stored as i64 nanos must become Value::Timestamp for correct comparison.
-            #[inline]
-            fn zm_probe_value(target: &TypedTarget, is_timestamp: bool) -> Value {
-                match target {
-                    TypedTarget::Int64(v) => {
-                        if is_timestamp {
-                            super::writer::timestamp_value(*v)
-                        } else {
-                            Value::Integer(*v)
-                        }
-                    }
-                    TypedTarget::Float64(v) => Value::Float(*v),
-                    TypedTarget::DictEq(s) => Value::Text(s.clone()),
-                }
             }
 
             // Pre-filter volumes using zone-map metadata to reduce parallel dispatch.
@@ -392,15 +385,14 @@ impl SegmentedTable {
                     let Some(zm) = vol.meta.zone_maps.get(*phys) else {
                         return true;
                     };
-                    let probe = zm_probe_value(&pred.target, pred.is_timestamp);
                     let nans = vol.meta.nan_count(*phys) != Some(0);
                     match pred.op {
-                        crate::core::Operator::Eq => zm.may_contain_eq(&probe, nans),
+                        crate::core::Operator::Eq => zm.may_contain_eq(&pred.probe, nans),
                         crate::core::Operator::Gt | crate::core::Operator::Gte => {
-                            zm.may_contain_gte(&probe, nans)
+                            zm.may_contain_gte(&pred.probe, nans)
                         }
                         crate::core::Operator::Lt | crate::core::Operator::Lte => {
-                            zm.may_contain_lte(&probe, nans)
+                            zm.may_contain_lte(&pred.probe, nans)
                         }
                         _ => true,
                     }
@@ -443,6 +435,8 @@ impl SegmentedTable {
             let bail = std::sync::atomic::AtomicBool::new(false);
             // A volume's expression failed: the volumes not begun are not read
             let failed = std::sync::atomic::AtomicBool::new(false);
+            // The `ProofPath`s the volumes took, a bit each, noted at the end
+            let proofs = std::sync::atomic::AtomicU32::new(0);
             let hidden =
                 &Self::hidden_in(tombstones_arc, hot_skip, volumes.iter().map(|(_, cs)| cs));
             // A side file over a key the comparisons bound names the only rows
@@ -519,7 +513,8 @@ impl SegmentedTable {
 
                     // Resolve predicates to physical column indices via mapping.
                     // A walk compares a text by its value, its dictionary unsearched
-                    let mut phys_preds: Vec<PhysPred> = Vec::with_capacity(preds.len());
+                    // The scan leaves out one its zone map shows every row passes
+                    let mut phys_preds: Vec<PhysPred<'_>> = Vec::with_capacity(preds.len());
                     let mut skip_volume = false;
 
                     for pred in &preds {
@@ -529,6 +524,12 @@ impl SegmentedTable {
                         }
                         match &mapping.sources[pred.schema_col_idx] {
                             super::writer::ColSource::Volume(phys_idx) => {
+                                if walk.is_none()
+                                    && vol.meta.all_pass(*phys_idx, pred.op, &pred.probe)
+                                {
+                                    ProofPath::Condition.took(&proofs);
+                                    continue;
+                                }
                                 let dict_id = if let (TypedTarget::DictEq(s), None) =
                                     (&pred.target, &walk)
                                 {
@@ -562,7 +563,7 @@ impl SegmentedTable {
                                         TypedTarget::DictEq(s) => TypedTarget::DictEq(s.clone()),
                                     },
                                     dict_id,
-                                    is_timestamp: pred.is_timestamp,
+                                    probe: &pred.probe,
                                 });
                             }
                             super::writer::ColSource::Default(val) => {
@@ -634,7 +635,7 @@ impl SegmentedTable {
                     }
 
                     // Row-group skip decisions
-                    let row_group_skips: Vec<bool> = if !vol.meta.row_groups.is_empty() {
+                    let row_group_skips: Vec<bool> = if !phys_preds.is_empty() {
                         vol.meta
                             .row_groups
                             .iter()
@@ -644,17 +645,16 @@ impl SegmentedTable {
                                         continue;
                                     }
                                     let zm = &rg.zone_maps[pp.phys_col];
-                                    let val_for_zm = zm_probe_value(&pp.target, pp.is_timestamp);
                                     let nans = vol.meta.nan_count(pp.phys_col) != Some(0);
                                     let dominated = match pp.op {
                                         crate::core::Operator::Eq => {
-                                            !zm.may_contain_eq(&val_for_zm, nans)
+                                            !zm.may_contain_eq(pp.probe, nans)
                                         }
                                         crate::core::Operator::Gt | crate::core::Operator::Gte => {
-                                            !zm.may_contain_gte(&val_for_zm, nans)
+                                            !zm.may_contain_gte(pp.probe, nans)
                                         }
                                         crate::core::Operator::Lt | crate::core::Operator::Lte => {
-                                            !zm.may_contain_lte(&val_for_zm, nans)
+                                            !zm.may_contain_lte(pp.probe, nans)
                                         }
                                         _ => false,
                                     };
@@ -676,7 +676,7 @@ impl SegmentedTable {
                     // What a volume's rows are tested by: its predicates, the
                     // row groups they skip and the rows shown
                     type VolumeRows<'r, 'e> = (
-                        &'r [PhysPred],
+                        &'r [PhysPred<'e>],
                         &'r [PhysPair],
                         &'r [PhysComputed<'e>],
                         &'r [bool],
@@ -1238,6 +1238,7 @@ impl SegmentedTable {
             self.check_cold()?;
             // A run whose last charge read no clock is checked once more
             deadline.check()?;
+            ProofPath::note(&proofs);
             Ok(Some(Some(groups)))
         })
     }

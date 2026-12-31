@@ -83,6 +83,7 @@ use crate::storage::mvcc::version_store::{
     AggregateCall, AggregateInput, AggregateOp, ExpressionCalls, GroupBy, LayoutToken, PlainCalls,
     RowCalls, EVERY_WRITE,
 };
+use crate::storage::scan_path::ProofPath;
 use crate::storage::traits::table::{KeyPast, NewKey, ScanAccess};
 use crate::storage::traits::{
     row_setter, CapturedGroups, ColdChange, FoundVersions, Index, IndexJudge, InsertCheck,

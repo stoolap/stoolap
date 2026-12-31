@@ -181,6 +181,7 @@ Frozen volumes store data column by column with multiple query acceleration tech
 - **ORDER BY PK + LIMIT**: `SELECT * FROM t ORDER BY id LIMIT 10` uses a k-way merge across sorted volume row_ids and the hot buffer B-tree, stopping after the requested rows
 - **IN list pruning**: `WHERE id IN (1, 2, 3)` derives min/max bounds from the IN values for zone-map pruning
 - **Zone map pruning**: Per-column min/max metadata per volume and per row group (65,536 rows, fewer in a volume of wide rows). Volumes that cannot match the WHERE clause are skipped entirely
+- **Zone map proofs**: An aggregate does not test a comparison on the rows of a volume whose min and max show that every row passes it
 - **Bloom filters**: Per-column bloom filters for fast equality rejection on text columns
 - **Binary search**: Sorted columns (like the primary key) use binary search to narrow scan ranges within a volume
 - **Parallel scanning**: When the parallel feature is enabled (default), multiple volumes are scanned concurrently using rayon. A threshold guard ensures small queries use the sequential path to avoid scheduling overhead
