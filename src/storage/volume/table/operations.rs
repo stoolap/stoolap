@@ -133,7 +133,7 @@ impl Table for SegmentedTable {
         // The cold rows the statement changes are read, filtered, set and
         // checked outside the fence; under it they are claimed, then the hot
         // rows are set, skipping every row the cold half ran the setter on
-        let looked = Default::default();
+        let looked = LookedMaps::charged(deadline, DeadlineSite::StorageUpdate);
         let prepared = self.prepare_cold_updates(
             &self.segment_mgr,
             named.as_deref().map(Vec::as_slice),
@@ -192,7 +192,7 @@ impl Table for SegmentedTable {
         let _admitted = self.admit_write()?;
         let mgr = Arc::clone(&self.segment_mgr);
         // The sealed rows the ids name are read outside the fence
-        let looked = Default::default();
+        let looked = LookedMaps::charged(Deadline::NONE, DeadlineSite::StorageDelete);
         let ids = Some(row_ids);
         let prepared = self.prepare_cold_deletes(&mgr, ids, None, true, Deadline::NONE, &looked)?;
         let hot_ids = prepared.hot_ids.as_deref().unwrap_or(row_ids);
@@ -222,7 +222,7 @@ impl Table for SegmentedTable {
         let handed = changed.len();
         // A sealed row the snapshot still holds is there to delete; a row
         // it does not is the hot store's, deleted if still visible
-        let looked = Default::default();
+        let looked = LookedMaps::charged(deadline, DeadlineSite::StorageDelete);
         let mut prepared =
             self.prepare_cold_deletes(&mgr, Some(row_ids), None, true, deadline, &looked)?;
         let seen = self.round_seen(&prepared.held, prepared.quiet);
@@ -323,7 +323,7 @@ impl Table for SegmentedTable {
         let bare = where_expr.is_some_and(|e| e.get_and_operands().is_none());
         if let Some(ids) = bare.then(|| self.named_keys(access, where_expr)).flatten() {
             let mgr = Arc::clone(&self.segment_mgr);
-            let looked = Default::default();
+            let looked = LookedMaps::charged(deadline, DeadlineSite::StorageDelete);
             let prepared =
                 self.prepare_cold_deletes(&mgr, Some(&ids), None, false, deadline, &looked)?;
             let seen = self.round_seen(&prepared.held, prepared.quiet);
@@ -334,7 +334,7 @@ impl Table for SegmentedTable {
         // The sealed rows the filter selects are read and evaluated outside
         // the fence; under it they are claimed, then the hot rows deleted
         let mgr = Arc::clone(&self.segment_mgr);
-        let looked = Default::default();
+        let looked = LookedMaps::charged(deadline, DeadlineSite::StorageDelete);
         let prepared =
             self.prepare_cold_deletes(&mgr, None, where_expr, false, deadline, &looked)?;
         let seen = self.round_seen(&prepared.held, prepared.quiet);

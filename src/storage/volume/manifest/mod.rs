@@ -27,6 +27,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::common::deadline::{Deadline, DeadlineSite, CHARGE_BEAT};
 use crate::common::{KeyMap, KeySet};
 use parking_lot::RwLock;
 
@@ -214,14 +215,22 @@ fn bits_without(row_count: usize, dead: &[u32]) -> Vec<u64> {
 type BuiltUniqueIndex = (Vec<usize>, Arc<Vec<super::writer::UniqueEntry>>);
 
 /// The segment maps a statement's claims looked for their rows in, kept
-/// until the statement let go of the seal fence. An UPDATE looks twice at
-/// most, for the rows it changes and for those it leaves as they are
-#[derive(Default)]
+/// until the statement let go of the seal fence, and its deadline with the
+/// site a look at them is charged at. An UPDATE looks twice at most, for
+/// the rows it changes and for those it leaves as they are
 pub(crate) struct LookedMaps {
     maps: [std::cell::OnceCell<Arc<KeyMap<u64, ColdSegment>>>; 2],
+    by: (Deadline, DeadlineSite),
 }
 
 impl LookedMaps {
+    pub(crate) fn charged(deadline: Deadline, site: DeadlineSite) -> Self {
+        Self {
+            maps: Default::default(),
+            by: (deadline, site),
+        }
+    }
+
     /// Keeps `map` without an allocation, for a caller under a lock
     fn keep(&self, map: Arc<KeyMap<u64, ColdSegment>>) -> &KeyMap<u64, ColdSegment> {
         let [first, second] = &self.maps;
@@ -432,6 +441,14 @@ thread_local! {
     static CLEANUP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Rows a visibility computation read on this thread
     static VISIBILITY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Volumes the claims of this thread looked in and ids they read there
+    static LOOKED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[inline]
+fn count_looked(_volumes: usize, _ids: usize) {
+    #[cfg(test)]
+    LOOKED.with(|n| n.set((n.get().0 + _volumes, n.get().1 + _ids)));
 }
 
 #[inline]

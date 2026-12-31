@@ -25,7 +25,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use stoolap::core::Error;
-use stoolap::executor::Deadline;
+use stoolap::executor::{Deadline, DeadlineSite};
 use stoolap::storage::mvcc::registry::CommitCut;
 use stoolap::storage::traits::{Engine, FoundVersions, ScanAccess, VersionMark};
 use stoolap::test_failpoints::{
@@ -872,6 +872,53 @@ fn a_volume_retired_while_the_claims_look_in_it_is_let_go_outside_the_fence() {
     // Two files of the round and one of the claims
     let expected = statements.map(|(sql, changed)| (sql, (changed, true, (3, 0))));
     assert_eq!(ran, expected);
+}
+
+/// Runs `write` on a table whose rows 1 and 2 are sealed, with a deadline
+/// that passes at `site` once its claims look for their rows in the volumes;
+/// whether it was cancelled, and whether row 1 was free for another
+/// transaction before it ended
+fn cancelled_while_the_claims_look(
+    site: DeadlineSite,
+    write: impl FnOnce(&mut dyn stoolap::storage::traits::Table) -> stoolap::core::Result<i32>,
+) -> (bool, bool) {
+    use stoolap::test_failpoints::{after_claim_volumes_taken, pass_deadline_at_here};
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    seal_rows(&db, &[(1, 10), (2, 20)]);
+    seal_rows(&db, &[(3, 30)]);
+    let other = db.clone();
+    stoolap::test_failpoints::after_cold_round_settled(move || {
+        assert!(delete_and_compact_away_apart(&other, 3));
+        after_claim_volumes_taken(move || pass_deadline_at_here(site));
+    });
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let mut table = txn.get_table("t").unwrap();
+    let written = write(&mut *table);
+    stoolap::test_failpoints::keep_deadlines();
+    let free = execute_apart(&db, "UPDATE t SET x = 5 WHERE id = 1");
+    drop(table);
+    txn.rollback().unwrap();
+    (matches!(written, Err(Error::QueryCancelled)), free)
+}
+
+#[test]
+fn a_deadline_that_passes_while_the_claims_look_for_their_rows_lets_them_go() {
+    use stoolap::test_failpoints::an_hour_away;
+    let updated = cancelled_while_the_claims_look(DeadlineSite::StorageUpdate, |table| {
+        let mut set = |_: i64, mut row: stoolap::core::Row| {
+            row.set(1, stoolap::core::Value::Integer(9))?;
+            Ok((row, true))
+        };
+        table.update_by_row_ids_with_deadline(&[1], &mut set, an_hour_away())
+    });
+    let deleted = cancelled_while_the_claims_look(DeadlineSite::StorageDelete, |table| {
+        // In a volume the table held then, one its round will read
+        let found = FoundVersions::new(CommitCut::every(), table.sealed_volume_ids());
+        table.delete_found(&mut vec![1], &found, &mut Vec::new(), an_hour_away())
+    });
+    assert_eq!((updated, deleted), ((true, true), (true, true)));
 }
 
 #[test]

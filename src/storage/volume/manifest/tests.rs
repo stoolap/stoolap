@@ -852,13 +852,136 @@ fn ids_are_looked_for_in_an_undecided_volume_without_ordering_it() {
         (1, segment_holding(&[1, 2], None)),
         (2, undecided(unordered)),
     ];
-    *mgr.segments.write() = Arc::new(segments.into_iter().collect());
-    let missing = |ids: &[i64]| mgr.first_in_no_volume(ids.iter().copied(), &LookedMaps::default());
+    list(&mgr, segments);
+    let missing = |ids: &[i64]| look_for(&mgr, ids, Deadline::NONE).unwrap();
     assert_eq!(missing(&[9, 2, 7]), None);
     assert_eq!(missing(&[9, 6, 2, 3]), Some(3));
     assert_eq!(missing(&[7, 5]), Some(5), "5 has only a dead copy");
     let segments = mgr.segments_raw();
     assert!(segments[&2].volume.meta.row_order.get().is_none());
+}
+
+/// Makes `segments` the table's, in the map and in the manifest
+fn list(mgr: &SegmentManager, segments: impl IntoIterator<Item = (u64, ColdSegment)>) {
+    let segments: KeyMap<u64, ColdSegment> = segments.into_iter().collect();
+    for (&id, cs) in &segments {
+        let ids: Vec<i64> = cs.volume.meta.row_ids.iter().collect();
+        mgr.manifest.write().add_segment(meta_for_ids(id, &ids));
+    }
+    *mgr.segments.write() = Arc::new(segments);
+}
+
+/// `first_in_no_volume` as an UPDATE's claims ask it, `LOOKED` from zero
+fn look_for(mgr: &SegmentManager, ids: &[i64], by: Deadline) -> crate::core::Result<Option<i64>> {
+    LOOKED.with(|n| n.set((0, 0)));
+    let looked = LookedMaps::charged(by, DeadlineSite::StorageUpdate);
+    mgr.first_in_no_volume(ids.iter().copied(), &looked)
+}
+
+#[test]
+fn a_volume_whose_ids_do_not_meet_the_ones_looked_for_is_not_looked_in() {
+    let mgr = SegmentManager::new("t", None);
+    // Volume n holds 100n + 3, 100n + 1 and 100n + 2, their order undecided
+    let volume = |n: i64| ColdSegment {
+        volume: volume_of(&[100 * n + 3, 100 * n + 1, 100 * n + 2]),
+        ..segment_holding(&[1], None)
+    };
+    list(&mgr, (1..=8).map(|n| (n as u64, undecided(volume(n)))));
+    let looked = |ids: &[i64]| {
+        let missing = look_for(&mgr, ids, Deadline::NONE).unwrap();
+        (missing, LOOKED.with(|n| n.get().0))
+    };
+    assert_eq!(looked(&[50]), (Some(50), 0), "before every volume");
+    assert_eq!(looked(&[250]), (Some(250), 0), "between two");
+    assert_eq!(looked(&[804, 900]), (Some(804), 0), "past every volume");
+    assert_eq!(looked(&[301]), (None, 1), "the smallest id of one");
+    assert_eq!(looked(&[303]), (None, 1), "the largest id of one");
+    assert_eq!(looked(&[203, 302, 401]), (None, 3), "one in each of three");
+}
+
+#[test]
+fn a_look_for_ids_past_its_deadline_reads_none() {
+    let mgr = SegmentManager::new("t", None);
+    let unordered = ColdSegment {
+        volume: volume_of(&[9, 5, 7]),
+        ..segment_holding(&[1], None)
+    };
+    list(&mgr, [(1, undecided(unordered))]);
+    let passed = Deadline::at(Some(crate::common::time_compat::Instant::now()));
+    // 50 is in no volume's range, so nothing but taking it is left to charge
+    for id in [7, 50] {
+        let looked = look_for(&mgr, &[id], passed);
+        assert!(matches!(looked, Err(crate::core::Error::QueryCancelled)));
+        assert_eq!(LOOKED.with(|n| n.get()), (0, 0), "{id}");
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_look_for_ids_makes_room_for_many_volumes_without_the_manifest_lock() {
+    use crate::storage::failpoints::volume::after_many_volumes_room_made;
+    let mgr = Arc::new(SegmentManager::new("t", None));
+    list(
+        &mgr,
+        (1..=18).map(|n| (n as u64, segment_holding(&[n], None))),
+    );
+    let added = Arc::clone(&mgr);
+    after_many_volumes_room_made(move || {
+        let mut manifest = added.manifest.try_write().expect("the lock is held");
+        manifest.add_segment(meta_for_ids(19, &[19]));
+        let mut segments = KeyMap::clone(&added.segments.read());
+        segments.insert(19, segment_holding(&[19], None));
+        *added.segments.write() = Arc::new(segments);
+    });
+    let ids: Vec<i64> = (1..=19).collect();
+    assert_eq!(look_for(&mgr, &ids, Deadline::NONE).unwrap(), None);
+    assert_eq!(LOOKED.with(|n| n.get().0), 19);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_look_for_ids_is_charged_by_the_beat_in_every_volume_it_reads() {
+    use crate::common::failpoints::{an_hour_away, pass_deadline_after_here};
+    let _guard = crate::storage::failpoints::guard();
+    let many = 3 * CHARGE_BEAT as i64;
+    // Too far apart to be packed, so whether they ascend is asked of each
+    let ascending: Vec<i64> = (0..many).map(|n| n << 32).collect();
+    let mut last_apart = ascending.clone();
+    last_apart.swap(many as usize - 2, many as usize - 1);
+    let descending: Vec<i64> = ascending.iter().rev().copied().collect();
+    let below: Vec<i64> = (-many..0).collect();
+    let (one, late) = (&ascending[1..2], &ascending[many as usize - 2..][..1]);
+    // Taking the ids, listing the volumes, comparing the volume's ids, then
+    // searching for the ids or gathering them and walking the volume
+    for (held, order_known, asked, missing, beats) in [
+        (&ascending, true, &ascending[..], None, 3 + 1 + 3),
+        (&ascending, true, &below[..], Some(-many), 3 + 1),
+        (&ascending, false, one, None, 1 + 1 + 3 + 1),
+        (&last_apart, false, late, None, 1 + 1 + 3 + 1 + 3),
+        (&descending, false, one, None, 1 + 1 + 1 + 1 + 3),
+    ] {
+        let mgr = SegmentManager::new("t", None);
+        let cs = ColdSegment {
+            volume: volume_of(held),
+            ..segment_holding(&[1], None)
+        };
+        let cs = if order_known { cs } else { undecided(cs) };
+        assert_eq!(cs.volume.meta.row_order.get().is_some(), order_known);
+        list(&mgr, [(1, cs)]);
+        for charges in 0..=beats {
+            pass_deadline_after_here(DeadlineSite::StorageUpdate, charges);
+            let looked = look_for(&mgr, asked, an_hour_away());
+            let read = LOOKED.with(|n| n.get().1);
+            assert!(read <= charges * CHARGE_BEAT, "{read} ids, {charges} paid");
+            match charges < beats {
+                true => assert!(matches!(looked, Err(crate::core::Error::QueryCancelled))),
+                false => assert_eq!(looked.unwrap(), missing),
+            }
+        }
+        let segments = mgr.segments_raw();
+        let decided = segments[&1].volume.meta.row_order.get().is_some();
+        assert_eq!(decided, order_known, "the look decided the volume's order");
+    }
 }
 
 #[test]

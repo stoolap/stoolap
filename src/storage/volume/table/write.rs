@@ -852,7 +852,7 @@ impl SegmentedTable {
         if seen.segments.is_some_and(|read| mgr.segments_are(read)) {
             return Ok(());
         }
-        match mgr.first_in_no_volume(rows.iter().map(row_id), seen.looked) {
+        match mgr.first_in_no_volume(rows.iter().map(row_id), seen.looked)? {
             Some(id) => Err(Self::write_conflict(mgr, id)),
             None => Ok(()),
         }
@@ -868,7 +868,7 @@ impl SegmentedTable {
         let txn_id = self.txn_id();
         // The cold rows named are read, set and checked outside the fence;
         // the ids no cold volume holds are the hot store's
-        let looked = Default::default();
+        let looked = LookedMaps::charged(deadline, DeadlineSite::StorageUpdate);
         let mgr = &self.segment_mgr;
         let prepared =
             self.prepare_cold_updates(mgr, Some(row_ids), None, setter, deadline, &looked)?;

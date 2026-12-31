@@ -478,29 +478,129 @@ impl SegmentManager {
     /// removes its file, which the caller may not do where it stands
     pub(crate) fn first_in_no_volume(
         &self,
-        ids: impl Iterator<Item = i64>,
+        ids: impl ExactSizeIterator<Item = i64>,
         looked: &LookedMaps,
-    ) -> Option<i64> {
-        let mut missing: KeySet<i64> = ids.collect();
-        let segments = looked.keep(self.segments_raw());
+    ) -> crate::core::Result<Option<i64>> {
+        match looked.by.0.is_none() {
+            true => self.first_missing::<false>(ids, looked),
+            false => self.first_missing::<true>(ids, looked),
+        }
+    }
+
+    /// `first_in_no_volume` over the volumes whose id range meets that of
+    /// `ids`; when `TIMED`, each run of ids it takes, compares, searches for
+    /// or reads is charged first
+    fn first_missing<const TIMED: bool>(
+        &self,
+        mut ids: impl ExactSizeIterator<Item = i64>,
+        looked: &LookedMaps,
+    ) -> crate::core::Result<Option<i64>> {
+        let (deadline, site) = looked.by;
+        let pay = |units: usize| match TIMED {
+            true => deadline.charge(site, units),
+            false => Ok(()),
+        };
+        let mut missing = Vec::with_capacity(ids.len());
+        let (mut from, mut to) = (i64::MAX, i64::MIN);
+        while ids.len() > 0 {
+            pay(ids.len().min(CHARGE_BEAT))?;
+            for id in ids.by_ref().take(CHARGE_BEAT) {
+                count_looked(0, 1);
+                (from, to) = (from.min(id), to.max(id));
+                missing.push(id);
+            }
+        }
+        // The manifest's lock is never held while room for its volumes is made
+        let mut meeting = smallvec::SmallVec::<[u64; 16]>::new();
+        let (listed, segments) = loop {
+            let manifest = self.manifest.read();
+            let listed = manifest.segments.len();
+            if listed <= meeting.capacity() {
+                let meets = |m: &&SegmentMeta| m.min_row_id <= to && from <= m.max_row_id;
+                let volumes = manifest.segments.iter().filter(meets);
+                meeting.extend(volumes.map(|m| m.segment_id));
+                break (listed, looked.keep(Arc::clone(&*self.segments.read())));
+            }
+            drop(manifest);
+            meeting.reserve_exact(listed);
+            #[cfg(feature = "test-failpoints")]
+            crate::storage::failpoints::volume::many_volumes_room_made();
+        };
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::storage::failpoints::volume::claim_volumes_taken();
-        for cold in segments.values() {
+        pay(listed)?;
+        // The volumes whose ids are in no known order go to the front of
+        // `meeting`, to be walked once the others were searched
+        let mut walked = 0;
+        for at in 0..meeting.len() {
+            let Some(cold) = segments.get(&meeting[at]) else {
+                continue;
+            };
             if missing.is_empty() {
-                break;
+                return Ok(None);
             }
-            let held = &cold.volume.meta.row_ids;
-            if cold.volume.meta.row_order.get().is_some() || held.ascends() {
-                missing.retain(|&id| cold.locate_authoritative(id).is_none());
+            count_looked(1, 0);
+            let meta = &cold.volume.meta;
+            let decided = meta.row_order.get().is_some();
+            let mut pay_compared = |ids: usize| {
+                pay(ids)?;
+                count_looked(0, ids);
+                Ok(())
+            };
+            if !decided && !meta.row_ids.ascends_paying(&mut pay_compared)? {
+                meeting[walked] = meeting[at];
+                walked += 1;
                 continue;
             }
-            for (idx, id) in held.iter().enumerate() {
-                if missing.contains(&id) && !cold.is_dead(idx) {
-                    missing.remove(&id);
+            // Asking an undecided volume its order could read its file here
+            let holds = |id: i64| match decided {
+                true => cold.locate_authoritative(id).is_some(),
+                false => {
+                    let place = meta.row_ids.search_ascending(id);
+                    place.is_some_and(|idx| !cold.is_dead(idx))
+                }
+            };
+            let mut left = 0;
+            for start in (0..missing.len()).step_by(CHARGE_BEAT) {
+                let end = missing.len().min(start + CHARGE_BEAT);
+                pay(end - start)?;
+                for asked in start..end {
+                    count_looked(0, 1);
+                    let id = missing[asked];
+                    if !holds(id) {
+                        missing[left] = id;
+                        left += 1;
+                    }
+                }
+            }
+            missing.truncate(left);
+        }
+        if walked == 0 {
+            return Ok(missing.into_iter().min());
+        }
+        let mut wanted = KeySet::<i64>::default();
+        wanted.reserve(missing.len());
+        for ids in missing.chunks(CHARGE_BEAT) {
+            pay(ids.len())?;
+            wanted.extend(ids);
+        }
+        for cold in meeting[..walked].iter().filter_map(|id| segments.get(id)) {
+            let held = &cold.volume.meta.row_ids;
+            for start in (0..held.len()).step_by(CHARGE_BEAT) {
+                if wanted.is_empty() {
+                    return Ok(None);
+                }
+                let end = held.len().min(start + CHARGE_BEAT);
+                pay(end - start)?;
+                for (idx, id) in (start..end).zip(held.iter_range(start..end)) {
+                    count_looked(0, 1);
+                    if wanted.contains(&id) && !cold.is_dead(idx) {
+                        wanted.remove(&id);
+                    }
                 }
             }
         }
-        missing.into_iter().min()
+        Ok(wanted.into_iter().min())
     }
 
     /// Reload a single cold volume by segment ID. Returns the loaded volume
