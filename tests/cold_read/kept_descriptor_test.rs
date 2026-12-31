@@ -17,17 +17,13 @@
 
 #![cfg(feature = "test-failpoints")]
 
-use stoolap::test_failpoints::volume_file_opens;
+use stoolap::test_failpoints::thread_volume_file_opens;
 use stoolap::Database;
-
-/// The open counter is process-wide
-static OPENS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const ROWS_PER_VOLUME: i64 = 200_000;
 
 #[test]
 fn a_scan_opens_each_volume_file_once() {
-    let _opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!(
         "file://{}?checkpoint_on_close=off&checkpoint_interval=0&compact_threshold=100",
@@ -52,20 +48,20 @@ fn a_scan_opens_each_volume_file_once() {
         db.close().unwrap();
     }
     let db = Database::open(&dsn).unwrap();
-    db.execute("PRAGMA GROUP_CACHE_MB = 0", ()).unwrap();
+    let _no_cache = crate::without_group_cache();
     let want: i64 = (1..=2 * ROWS_PER_VOLUME).map(|i| i * 2).sum();
-    let before = volume_file_opens();
+    let before = thread_volume_file_opens();
     let sum: i64 = db.query_one("SELECT SUM(k + 0) FROM t", ()).unwrap();
     assert_eq!(sum, want);
-    let first = volume_file_opens() - before;
+    let first = thread_volume_file_opens() - before;
     assert!(
         first <= 2,
         "the scan of two volumes of four groups each opened their files {first} times"
     );
-    let before = volume_file_opens();
+    let before = thread_volume_file_opens();
     let sum: i64 = db.query_one("SELECT SUM(k + 1) FROM t", ()).unwrap();
     assert_eq!(sum, want + 2 * ROWS_PER_VOLUME);
-    let again = volume_file_opens() - before;
+    let again = thread_volume_file_opens() - before;
     assert_eq!(
         again, 0,
         "a second scan opened the files again {again} times"
@@ -74,7 +70,6 @@ fn a_scan_opens_each_volume_file_once() {
 
 #[test]
 fn point_reads_through_side_files_open_each_file_once() {
-    let _opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!(
         "file://{}?checkpoint_on_close=off&checkpoint_interval=0&compact_threshold=100",
@@ -105,7 +100,7 @@ fn point_reads_through_side_files_open_each_file_once() {
     // Far less page cache than the side files: most probes read their
     // pages from the file
     db.execute("PRAGMA INDEX_CACHE_MB = 1", ()).unwrap();
-    let before = volume_file_opens();
+    let before = thread_volume_file_opens();
     for i in 0..50i64 {
         let k = (i * 104_729) % rows;
         let ids: Vec<i64> = db
@@ -115,7 +110,7 @@ fn point_reads_through_side_files_open_each_file_once() {
             .collect();
         assert_eq!(ids.len(), 1, "k = {k}");
     }
-    let opens = volume_file_opens() - before;
+    let opens = thread_volume_file_opens() - before;
     // Two volume files and their two side files
     assert!(opens <= 4, "50 point reads opened the files {opens} times");
 }

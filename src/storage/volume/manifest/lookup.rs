@@ -676,24 +676,26 @@ impl SegmentManager {
         needed: Option<&[bool]>,
         cut: &crate::storage::mvcc::registry::CommitCut,
     ) -> crate::core::Result<Option<crate::core::Row>> {
+        let loaded;
         let vol = if cold.volume.is_cold() {
             // Through the file this capture pinned, so a segment a
             // compaction dropped since is still the one read
-            let loaded = match &cold.file {
+            loaded = match &cold.file {
                 Some(handle) => self.ensure_pinned_volume(seg_id, handle)?,
                 None => self.ensure_volume(seg_id)?,
             };
-            match loaded {
+            match &loaded {
                 Some(v) => v,
                 // A segment without a pinned file that compaction removed,
                 // which takes no born volume: fresh state
                 None => return self.get_cold_row_normalized_retry(row_id, needed, cut),
             }
         } else {
+            // The capture keeps the volume, so its shared count is left alone
             cold.volume.mark_accessed();
-            Arc::clone(&cold.volume)
+            &cold.volume
         };
-        Ok(Some(row_of(&vol, idx, &cold.mapping, needed)?))
+        Ok(Some(row_of(vol, idx, &cold.mapping, needed)?))
     }
 
     /// Retry get_cold_row_normalized with a fresh consistent snapshot after compaction.

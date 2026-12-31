@@ -1231,6 +1231,9 @@ thread_local! {
     static ESTIMATE_COLD_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ESTIMATE_COLD_VIEW_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static GROUP_CACHE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static GROUP_CACHE_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(feature = "test-failpoints")]
+    static GROUP_CACHE_READS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     static GROUP_COLUMN_DECODES: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
     static COLD_MAP_CAPTURED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
@@ -1976,6 +1979,30 @@ pub(crate) fn group_cache_loaded() {
     GROUP_CACHE_LOADS.with(|n| n.set(n.get() + 1));
 }
 
+/// Times this thread took the decoded group cache's lock
+pub fn group_cache_locks() -> usize {
+    GROUP_CACHE_LOCKS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn group_cache_locked() {
+    // A store dropped with the thread's locals takes the lock too
+    let _ = GROUP_CACHE_LOCKS.try_with(|n| n.set(n.get() + 1));
+}
+
+/// Hits and misses in the decoded group cache on this thread.
+#[cfg(feature = "test-failpoints")]
+pub fn group_cache_reads() -> (u64, u64) {
+    GROUP_CACHE_READS.with(std::cell::Cell::get)
+}
+
+#[cfg(feature = "test-failpoints")]
+pub(crate) fn group_cache_read(hits: u64, misses: u64) {
+    GROUP_CACHE_READS.with(|n| {
+        let (old_hits, old_misses) = n.get();
+        n.set((old_hits + hits, old_misses + misses));
+    });
+}
+
 /// The (column, row group) blocks this thread decoded since the last call,
 /// in order; taking them clears the record
 pub fn take_group_column_decodes() -> Vec<(usize, usize)> {
@@ -2035,13 +2062,26 @@ pub(crate) fn volume_file_read() {
 /// Times a volume file was opened, by every thread of the process
 static VOLUME_FILE_OPENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(feature = "test-failpoints")]
+thread_local! {
+    static THREAD_VOLUME_FILE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Volume file opens so far, process-wide
 pub fn volume_file_opens() -> usize {
     VOLUME_FILE_OPENS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Volume file opens so far on the calling thread.
+#[cfg(feature = "test-failpoints")]
+pub fn thread_volume_file_opens() -> usize {
+    THREAD_VOLUME_FILE_OPENS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn volume_file_opened() {
     VOLUME_FILE_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "test-failpoints")]
+    let _ = THREAD_VOLUME_FILE_OPENS.try_with(|n| n.set(n.get() + 1));
 }
 
 pub(super) fn reset() {

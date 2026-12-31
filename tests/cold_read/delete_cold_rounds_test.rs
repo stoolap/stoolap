@@ -21,7 +21,6 @@ use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use stoolap::core::Error;
@@ -104,39 +103,6 @@ fn on_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Op
     finished.recv_timeout(WATCHDOG).ok()
 }
 
-/// The process-wide group cache budget at zero while held, restored on
-/// drop; held one at a time, since tests share the process under cargo test
-struct NoGroupCache<'a> {
-    db: &'a Database,
-    budget: i64,
-    _serial: MutexGuard<'static, ()>,
-}
-
-static GROUP_CACHE_BUDGET: Mutex<()> = Mutex::new(());
-
-impl<'a> NoGroupCache<'a> {
-    fn set(db: &'a Database) -> Self {
-        let serial = GROUP_CACHE_BUDGET
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let budget: i64 = db.query_one("PRAGMA GROUP_CACHE_MB", ()).unwrap();
-        db.execute("PRAGMA GROUP_CACHE_MB = 0", ()).unwrap();
-        Self {
-            db,
-            budget,
-            _serial: serial,
-        }
-    }
-}
-
-impl Drop for NoGroupCache<'_> {
-    fn drop(&mut self) {
-        let _ = self
-            .db
-            .execute(&format!("PRAGMA GROUP_CACHE_MB = {}", self.budget), ());
-    }
-}
-
 /// From another thread: deletes row 1 and commits, then runs VACUUM;
 /// true when its GC removed the deleted hot version
 fn delete_and_collect_apart(db: &Database) -> bool {
@@ -169,7 +135,7 @@ fn reads_of(delete: impl FnOnce(&Database) -> i64) -> (i64, (usize, usize)) {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     seal_rows(&db, &[(1, 10), (2, 20), (3, 30)]);
-    let _no_cache = NoGroupCache::set(&db);
+    let _no_cache = crate::without_group_cache();
     db.engine().cold_volumes_for_test("t");
     let reads = file_reads();
     let deleted = delete(&db);

@@ -34,6 +34,14 @@ pub const DEFAULT_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// (block store id, column, group)
 pub type GroupKey = (usize, u32, u32);
 
+/// One column a row read asks the cache for
+pub(super) struct GroupAsk {
+    pub(super) column: usize,
+    /// Where the reader puts what it reads of the column
+    pub(super) place: usize,
+    pub(super) held: Option<Arc<ColumnData>>,
+}
+
 struct Slot {
     cell: OnceLock<std::io::Result<Arc<ColumnData>>>,
     /// The decoder charges the entry's bytes once
@@ -82,6 +90,33 @@ impl DecodedGroupCache {
         }
     }
 
+    /// Gives each of `asks` its column's group `group` when it is held here
+    /// decoded, all under one lock; the others are left to `get_or_decode`.
+    /// The asks come empty. Returns whether there were both hits and misses.
+    pub(super) fn take_held(&self, store_id: usize, group: u32, asks: &mut [GroupAsk]) -> bool {
+        if self.budget.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let mut hits = 0;
+        let mut inner = self.lock();
+        let Inner { entries, tick, .. } = &mut *inner;
+        for ask in asks.iter_mut() {
+            if let Some(entry) = entries.get_mut(&(store_id, ask.column as u32, group))
+                && let Some(Ok(column)) = entry.slot.cell.get()
+            {
+                *tick += 1;
+                entry.last_used = *tick;
+                hits += 1;
+                ask.held = Some(Arc::clone(column));
+            }
+        }
+        drop(inner);
+        self.hits.fetch_add(hits, Ordering::Relaxed);
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::volume::group_cache_read(hits, 0);
+        hits > 0 && (hits as usize) < asks.len()
+    }
+
     /// The decoded column for `key`, decoding it with `decode` when absent.
     /// A budget of zero bypasses the cache.
     pub fn get_or_decode(
@@ -101,10 +136,14 @@ impl DecodedGroupCache {
                 Some(entry) => {
                     entry.last_used = tick;
                     self.hits.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "test-failpoints")]
+                    crate::storage::failpoints::volume::group_cache_read(1, 0);
                     Arc::clone(&entry.slot)
                 }
                 None => {
                     self.misses.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "test-failpoints")]
+                    crate::storage::failpoints::volume::group_cache_read(0, 1);
                     let slot = Arc::new(Slot {
                         cell: OnceLock::new(),
                         charged: AtomicBool::new(false),
@@ -240,6 +279,8 @@ impl DecodedGroupCache {
     }
 
     fn lock(&self) -> parking_lot::MutexGuard<'_, Inner> {
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::volume::group_cache_locked();
         self.inner.lock()
     }
 }

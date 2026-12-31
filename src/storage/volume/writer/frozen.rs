@@ -18,6 +18,7 @@ use crate::common::SmartString;
 use crate::core::{Row, Value};
 
 use super::super::column::ColumnData;
+use super::super::group_cache::{GroupAsk, DECODED_GROUPS};
 use super::super::row_ids::RowIds;
 use super::unique::{unique_cell_hashes, unique_matches};
 use super::{
@@ -54,6 +55,8 @@ pub struct RowReader {
     volume: Arc<FrozenVolume>,
     /// By physical column: the group held and its first row
     pinned: Vec<Option<(Arc<ColumnData>, usize)>>,
+    /// The group `pin_held` last asked the decoded group cache for
+    asked: Option<usize>,
 }
 
 impl RowReader {
@@ -62,6 +65,7 @@ impl RowReader {
         Self {
             volume,
             pinned: vec![None; columns],
+            asked: None,
         }
     }
 
@@ -71,6 +75,65 @@ impl RowReader {
 
     pub(crate) fn pin_group_column(&mut self, col: usize, start: usize, data: Arc<ColumnData>) {
         self.pinned[col] = Some((data, start));
+    }
+
+    /// Pins what the decoded group cache holds of row `idx`'s group, of the
+    /// schema columns `reads` names, 32 at a time under one lock each.
+    fn pin_held(&mut self, idx: usize, mapping: &ColumnMapping, reads: impl Fn(usize) -> bool) {
+        const RUN: usize = 32;
+        let FrozenVolume { columns, meta, .. } = &*self.volume;
+        let shift = meta.group_shift();
+        let group = idx >> shift;
+        if self.asked == Some(group) || !columns.should_use_group_cache() {
+            return;
+        }
+        self.asked = Some(group);
+        let Some(store) = columns.compressed_store() else {
+            return;
+        };
+        let start = group << shift;
+        let pinned = &mut self.pinned;
+        let cache_on = DECODED_GROUPS.budget_bytes() != 0;
+        let mut asks = smallvec::SmallVec::<[GroupAsk; RUN]>::new();
+        let flush = |asks: &mut smallvec::SmallVec<[GroupAsk; RUN]>, pinned: &mut [_]| {
+            store.take_held(group, asks);
+            for ask in asks.drain(..) {
+                pinned[ask.place] = ask.held.map(|column| (column, start));
+            }
+        };
+        let mut want = |col: usize| {
+            if columns.resident(col).is_none()
+                && meta.row_id_column != Some(col)
+                && !matches!(&pinned[col], Some((_, held)) if *held == start)
+            {
+                // The last group's column is let go before the lock
+                pinned[col] = None;
+                if cache_on {
+                    asks.push(GroupAsk {
+                        column: col,
+                        place: col,
+                        held: None,
+                    });
+                    if asks.len() == RUN {
+                        flush(&mut asks, pinned);
+                    }
+                }
+            }
+        };
+        if mapping.is_identity {
+            (0..columns.len()).filter(|&ci| reads(ci)).for_each(want);
+        } else {
+            for (ci, source) in mapping.sources.iter().enumerate() {
+                if let ColSource::Volume(col) = source
+                    && reads(ci)
+                {
+                    want(*col);
+                }
+            }
+        }
+        if !asks.is_empty() {
+            flush(&mut asks, pinned);
+        }
     }
 
     /// The cell of `col_idx` at `row_idx`, whose row id is `row_id` when the
@@ -117,8 +180,10 @@ impl RowReader {
         known: &[bool],
         row: &mut Row,
     ) -> std::io::Result<()> {
+        let is_known = |ci: usize| known.get(ci).copied().unwrap_or(false);
+        self.pin_held(idx, mapping, |ci| !is_known(ci));
         for (ci, value) in row.values_mut().iter_mut().enumerate() {
-            if known.get(ci).copied().unwrap_or(false) {
+            if is_known(ci) {
                 continue;
             }
             *value = match mapping.sources.get(ci) {
@@ -143,6 +208,7 @@ impl RowReader {
         row_id: Option<i64>,
         mapping: &ColumnMapping,
     ) -> std::io::Result<Row> {
+        self.pin_held(idx, mapping, |_| true);
         if mapping.is_identity {
             let mut values = Vec::with_capacity(self.volume.columns.len());
             for col_idx in 0..self.volume.columns.len() {
@@ -172,6 +238,8 @@ impl RowReader {
         let Some(needed) = needed else {
             return self.row_with_id(idx, row_id, mapping);
         };
+        let reads = |ci: usize| needed.get(ci).copied().unwrap_or(false);
+        self.pin_held(idx, mapping, reads);
         let width = match mapping.is_identity {
             true => self.volume.columns.len(),
             false => mapping.sources.len(),
@@ -185,8 +253,7 @@ impl RowReader {
                     ColSource::Default(value) => Err(value),
                 },
             };
-            let read = needed.get(ci).copied().unwrap_or(false);
-            values.push(match (source, read) {
+            values.push(match (source, reads(ci)) {
                 (Ok(col_idx), true) => self.cell(col_idx, idx, row_id)?,
                 (Ok(col_idx), false) => Value::Null(self.volume.columns.data_type(col_idx)),
                 (Err(value), true) => value.clone(),
