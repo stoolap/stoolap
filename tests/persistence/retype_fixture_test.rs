@@ -217,6 +217,27 @@ fn a_nan_sealed_after_a_type_change_answers_from_its_cell() {
 }
 
 #[test]
+fn a_float_sum_of_a_column_without_bounds_is_taken_from_one_read() {
+    let dir = tempfile::tempdir().unwrap();
+    copy_tree(&fixture("retyped_before_seal"), dir.path());
+    let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for (deleted, expected) in [
+        (false, "Float(15.0),Float(5.0)"),
+        (true, "Float(8.5),Float(4.25)"),
+    ] {
+        if deleted {
+            db.execute("DELETE FROM t WHERE id = 2", ()).unwrap();
+        }
+        let sql = "SELECT SUM(x), AVG(x) FROM t";
+        assert_eq!(rows(&db, sql), [expected]);
+        let plan = rows(&db, &format!("EXPLAIN ANALYZE {sql}")).join("\n");
+        assert!(plan.contains("aggregate.stats"), "{deleted}: {plan}");
+    }
+    assert_eq!(volume_formats(dir.path()), ["STV4"; 2]);
+}
+
+#[test]
 fn an_index_on_a_column_sealed_after_a_type_change_answers_from_its_cells() {
     let dir = tempfile::tempdir().unwrap();
     copy_tree(&fixture("retyped_before_seal"), dir.path());
@@ -228,6 +249,12 @@ fn an_index_on_a_column_sealed_after_a_type_change_answers_from_its_cells() {
     ] {
         let index = format!("CREATE UNIQUE INDEX {table}_x ON {table} (x)");
         db.execute(&index, ()).unwrap();
+        assert_eq!(rows(&db, &format!("SELECT MIN(x) FROM {table}")), [least]);
+        let most = rows(&db, &format!("SELECT MAX(x) FROM {table}"));
+        assert_eq!(most, [greatest]);
+        // With a bound of its own, the index still leaves the volume's to the rows
+        let hot = format!("INSERT INTO {table} VALUES (5, 2)");
+        db.execute(&hot, ()).unwrap();
         assert_eq!(rows(&db, &format!("SELECT MIN(x) FROM {table}")), [least]);
         let most = rows(&db, &format!("SELECT MAX(x) FROM {table}"));
         assert_eq!(most, [greatest]);

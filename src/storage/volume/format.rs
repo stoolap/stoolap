@@ -1676,18 +1676,20 @@ pub(super) fn replaced_cells(type_tags: &[u8], blooms: &[ColumnBloomFilter]) -> 
         let hash = ColumnBloomFilter::hash_value_static(&zero);
         blooms
             .get(col)
-            .is_none_or(|bloom| bloom.might_contain_hash(hash))
+            .is_none_or(|bloom| bloom.might_contain_hash_of_any_build(hash))
     };
     (0..type_tags.len()).filter(may_hold_zero).collect()
 }
 
 /// Sets the bounds of V4 column `col` to those of the row groups, which v0.4.2
-/// and earlier took from the cells, or to NULL without groups
+/// and earlier took from the cells, or to NULL without groups. Of equal bounds,
+/// 0.0 and -0.0, the first group's stays, as a read of the cells keeps it
 fn bounds_from_groups(col: usize, zone: &mut ZoneMap, row_groups: &[super::column::RowGroupMeta]) {
     let groups = || row_groups.iter().map(|group| &group.zone_maps[col]);
     let bounded = |bound: &&Value| !bound.is_null();
     let least = (groups().map(|g| &g.min).filter(bounded)).min_by(|a, b| a.cmp(b));
-    let greatest = (groups().map(|g| &g.max).filter(bounded)).max_by(|a, b| a.cmp(b));
+    // `max_by` gives the last of equal ones
+    let greatest = (groups().rev().map(|g| &g.max).filter(bounded)).max_by(|a, b| a.cmp(b));
     let null = || Value::Null(DataType::Null);
     zone.min = least.cloned().unwrap_or_else(null);
     zone.max = greatest.cloned().unwrap_or_else(null);

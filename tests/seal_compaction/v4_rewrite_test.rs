@@ -138,6 +138,51 @@ fn a_v4_volume_is_pruned_by_a_column_without_a_zero_and_read_by_one_with_it() {
 }
 
 #[test]
+fn an_indexed_bound_of_a_v4_volume_is_the_zero_its_rows_give_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v4_zeros");
+    let whole = format!("file://{}?checkpoint_interval=3600", dir.display());
+    let db = Database::open(&whole).unwrap();
+    let create = "CREATE TABLE t (id INTEGER PRIMARY KEY, low FLOAT, high FLOAT)";
+    db.execute(create, ()).unwrap();
+    // 0.0 in the first row group and -0.0 in the second, each column's bound
+    db.execute(
+        "INSERT INTO t SELECT g.value, \
+         CASE g.value WHEN 5 THEN 0.0 WHEN 65600 THEN 0.0 * -1 ELSE 1.5 END, \
+         CASE g.value WHEN 5 THEN 0.0 WHEN 65600 THEN 0.0 * -1 ELSE -1.5 END \
+         FROM generate_series(1, 65700) g",
+        (),
+    )
+    .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.close().unwrap();
+    drop(db);
+    write_as_v4(&dir);
+    assert_eq!(magics(&dir), (1, 0));
+
+    let db = Database::open(&whole).unwrap();
+    let text = |sql: &str| -> Vec<String> {
+        let rows = db.query(sql, ()).unwrap();
+        rows.map(|row| format!("{:?}", row.unwrap().get_value(0).unwrap()))
+            .collect()
+    };
+    let last = text("SELECT low FROM t WHERE id = 65600");
+    assert_eq!(last, ["Float(-0.0)"]);
+    for (bound, path) in [(false, "aggregate.stats"), (true, "aggregate.index_bound")] {
+        if bound {
+            db.execute("CREATE INDEX t_low ON t (low)", ()).unwrap();
+            db.execute("CREATE INDEX t_high ON t (high)", ()).unwrap();
+        }
+        for call in ["MIN(low)", "MAX(high)"] {
+            let sql = format!("SELECT {call} FROM t");
+            assert_eq!(text(&sql), ["Float(0.0)"], "{path}: {call}");
+            let plan = text(&format!("EXPLAIN ANALYZE {sql}")).join("\n");
+            assert!(plan.contains(path), "{call}: {plan}");
+        }
+    }
+}
+
+#[test]
 fn compaction_rewrites_one_v4_volume_per_cycle_as_v5() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("v4_rewrite");

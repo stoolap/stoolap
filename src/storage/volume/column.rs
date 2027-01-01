@@ -960,6 +960,18 @@ impl ColumnBloomFilter {
         true
     }
 
+    /// [`Self::might_contain_hash`] for a filter of a build of either word
+    /// size: `insert_hash` places the bits in the word of the build it runs in
+    pub(super) fn might_contain_hash_of_any_build(&self, h: u64) -> bool {
+        let (low, high) = (h as u32, (h >> 32) as u32);
+        let set = |place: u64| {
+            let bit = (place % self.num_bits as u64) as usize;
+            self.bits[bit / 64] & (1u64 << (bit % 64)) != 0
+        };
+        (0..3).all(|i| set(h.wrapping_add(i * u64::from(high))))
+            || (0..3).all(|i| set(u64::from(low.wrapping_add(high.wrapping_mul(i)))))
+    }
+
     /// Compute bloom filter hash for a Value. Can be called once and reused
     /// across multiple volumes via `might_contain_hash`.
     pub fn hash_value_static(value: &Value) -> u64 {

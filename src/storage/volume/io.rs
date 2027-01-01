@@ -1482,8 +1482,9 @@ mod tests {
             .column("x", DataType::Float, true, false)
             .build();
         for (volume, zero_at) in [(1, None), (2, Some(40))] {
-            let mut builder = VolumeBuilder::with_capacity(&schema, 100);
-            for id in 1..=100 {
+            // A filter of 100 rows happens to show a zero by the 32-bit places
+            let mut builder = VolumeBuilder::with_capacity(&schema, 110);
+            for id in 1..=110 {
                 let x = match id {
                     50 => f64::NAN,
                     _ if zero_at == Some(id) => 0.0,
@@ -1497,7 +1498,7 @@ mod tests {
             let read = read_volume_from_disk(&path).unwrap();
             let zones = &read.meta.zone_maps;
             let id = (&zones[0].min, &zones[0].max);
-            assert_eq!(id, (&Value::Integer(1), &Value::Integer(100)));
+            assert_eq!(id, (&Value::Integer(1), &Value::Integer(110)));
             assert_eq!(zones[1].unbounded(), zero_at.is_some(), "{zero_at:?}");
             assert_eq!(read.meta.nan_count(1), Some(1), "{zero_at:?}");
         }
@@ -1514,6 +1515,21 @@ mod tests {
             replaced_cells(&tags[..1], &[ColumnBloomFilter::accept_all()]),
             [0]
         );
+    }
+
+    #[test]
+    fn a_v4_filter_shows_its_zero_wherever_it_was_written() {
+        use super::super::column::ColumnBloomFilter;
+        use super::super::format::{replaced_cells, COL_INT64};
+        // The bits of an INTEGER 0 in a filter of 100: of a 64-bit build, a 32-bit one
+        for bits in [[76, 16, 56], [36, 76, 20]] {
+            let word = bits.iter().fold(0u128, |word, bit| word | 1 << bit);
+            let bloom = ColumnBloomFilter::from_parts(100, &word.to_le_bytes());
+            assert_eq!(replaced_cells(&[COL_INT64], &[bloom]), [0], "{bits:?}");
+            let word = word & !(1 << 76);
+            let bloom = ColumnBloomFilter::from_parts(100, &word.to_le_bytes());
+            assert!(replaced_cells(&[COL_INT64], &[bloom]).is_empty());
+        }
     }
 
     #[test]

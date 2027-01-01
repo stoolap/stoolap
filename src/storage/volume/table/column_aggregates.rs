@@ -16,6 +16,52 @@
 
 use super::*;
 
+/// Adds the cells of `col` at `rows` to a run of `total`, and the magnitudes
+/// of FLOAT ones with `MAGNITUDES`
+fn add_cells<const MAGNITUDES: bool>(
+    total: &mut SumAccumulator,
+    col: &super::column::ColumnData,
+    rows: impl Iterator<Item = usize>,
+    as_float: bool,
+) {
+    use super::column::ColumnData;
+    let add_float = |run: &mut SumAccumulator, v: f64| match MAGNITUDES {
+        true => run.add_float_in_run(v),
+        false => run.add_float_in_bounded_run(v),
+    };
+    match col {
+        ColumnData::Int64 { values, nulls } if as_float => {
+            add_run(total, values, nulls, rows, |run, v| {
+                add_float(run, v as f64)
+            })
+        }
+        ColumnData::Int64 { values, nulls } => {
+            add_run(total, values, nulls, rows, SumAccumulator::add_int)
+        }
+        ColumnData::Float64 { values, nulls } => add_run(total, values, nulls, rows, add_float),
+        _ => {}
+    }
+}
+
+/// Adds the cells of `values` at `rows` that are not NULL. Out of line, with
+/// the run in a local, so the sum stays in registers
+#[inline(never)]
+fn add_run<T: Copy>(
+    total: &mut SumAccumulator,
+    values: &[T],
+    nulls: &[bool],
+    rows: impl Iterator<Item = usize>,
+    add: impl Fn(&mut SumAccumulator, T),
+) {
+    let mut run = *total;
+    for i in rows {
+        if !nulls[i] {
+            add(&mut run, values[i]);
+        }
+    }
+    *total = run;
+}
+
 impl SegmentedTable {
     pub(super) fn sum_column_impl(
         &self,
@@ -156,40 +202,24 @@ impl SegmentedTable {
                     None
                 };
                 let column = phys.map(|pi| vol.columns.get(pi)).transpose()?;
-                // The rows add no magnitudes: the volume's bounds stand for them
-                if let (true, Some(pi)) = (as_float, phys) {
-                    let bound = (vol.meta.stats.columns.get(pi))
-                        .map_or(f64::INFINITY, |stats| stats.magnitude_bound());
+                // The volume's bounds stand for its rows' magnitudes; without
+                // them the rows add their own
+                let bound = phys
+                    .and_then(|pi| vol.meta.stats.columns.get(pi))
+                    .filter(|stats| !stats.unbounded())
+                    .map(|stats| stats.magnitude_bound());
+                if let (true, Some(bound)) = (as_float, bound) {
                     total.add_bounded_parts((0, 0.0, bound), false, false, 0);
                 }
                 for rows in row_groups(start..vol.meta.row_count) {
                     deadline.charge(DeadlineSite::StorageAggregate, rows.len())?;
-                    for i in rows.clone() {
-                        if !shown.has(i) {
-                            continue;
+                    let cells = rows.clone().filter(|&i| shown.has(i));
+                    match column {
+                        Some(col) if as_float && bound.is_none() => {
+                            add_cells::<true>(&mut total, col, cells, as_float)
                         }
-                        if let Some(col) = column {
-                            if col.is_null(i) {
-                                continue;
-                            }
-                            match col {
-                                crate::storage::volume::column::ColumnData::Int64 {
-                                    values,
-                                    ..
-                                } if as_float => total.add_float_in_bounded_run(values[i] as f64),
-                                crate::storage::volume::column::ColumnData::Int64 {
-                                    values,
-                                    ..
-                                } => total.add_int(values[i]),
-                                crate::storage::volume::column::ColumnData::Float64 {
-                                    values,
-                                    ..
-                                } => total.add_float_in_bounded_run(values[i]),
-                                _ => {}
-                            }
-                        } else {
-                            add_default(&mut total, 1);
-                        }
+                        Some(col) => add_cells::<false>(&mut total, col, cells, as_float),
+                        None => cells.for_each(|_| add_default(&mut total, 1)),
                     }
                     total.settle_run(|| match column {
                         Some(
