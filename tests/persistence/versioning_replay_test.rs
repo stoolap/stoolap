@@ -201,6 +201,7 @@ fn a_crash_after_the_marker_opens_with_both_tables() {
 
 #[test]
 fn add_rewrites_no_volume_and_every_reopen_reads_its_time() {
+    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     mixed_table(&db);
@@ -230,6 +231,7 @@ fn add_rewrites_no_volume_and_every_reopen_reads_its_time() {
 
 #[test]
 fn drop_and_a_second_history_replay_in_order() {
+    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     mixed_table(&db);
@@ -354,6 +356,7 @@ fn snapshots(dir: &Path, table: &str) -> Vec<PathBuf> {
 
 #[test]
 fn a_backup_brings_back_both_tables_or_the_restore_changes_nothing() {
+    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     mixed_table(&db);
@@ -410,6 +413,7 @@ fn a_backup_brings_back_both_tables_or_the_restore_changes_nothing() {
 
 #[test]
 fn a_restore_past_the_end_of_a_history_brings_no_history_back() {
+    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     mixed_table(&db);
@@ -467,6 +471,7 @@ fn a_restore_with_the_clock_set_back_goes_on_from_the_restored_time() {
 
 #[test]
 fn reused_versioned_names_do_not_move_old_writes_on_reopen() {
+    let _guard = FailpointGuard::new();
     for history in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let dsn = format!("{}&sync_mode=full", dsn(dir.path()));
@@ -602,6 +607,7 @@ fn reopened_and_restored_history_is_refused_by_direct_store_commits() {
     use stoolap::storage::mvcc::version_store::TransactionVersionStore;
     use stoolap::storage::Engine;
 
+    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     mixed_table(&db);

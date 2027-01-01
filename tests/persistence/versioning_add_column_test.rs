@@ -86,6 +86,7 @@ fn versioned_table(db: &Database, sealed: bool) {
 
 /// `check` over [`versioned_table`] in memory, in files and sealed
 fn each_layout(name: &str, check: impl Fn(&Database, &str)) {
+    let _guard = FailpointGuard::new();
     for layout in ["memory", "file", "sealed"] {
         let dir = tempfile::tempdir().unwrap();
         let db = match layout {
@@ -191,6 +192,7 @@ fn check_written(db: &Database, when: &str) {
 /// ended before it hold the same value of it, the default or NULL
 #[test]
 fn both_tables_take_the_column_and_every_write_keeps_it() {
+    let _guard = FailpointGuard::new();
     for layout in ["memory", "file", "sealed", "sealed after", "reopened"] {
         let dir = tempfile::tempdir().unwrap();
         let mut db = match layout {
@@ -362,6 +364,7 @@ fn the_table_alone_keeps_the_constraints_of_the_column() {
 
 #[test]
 fn a_vector_column_goes_to_both_tables_with_its_dimensions() {
+    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     versioned_table(&db, true);
@@ -706,6 +709,7 @@ fn a_process_that_ends_when_the_statement_returns_leaves_the_column_in_both_tabl
 
 #[test]
 fn a_backup_brings_back_the_columns_of_both_tables() {
+    let _guard = FailpointGuard::new();
     for sealed in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path());
@@ -736,6 +740,7 @@ fn a_backup_brings_back_the_columns_of_both_tables() {
 /// goes on as an ordinary one
 #[test]
 fn dropping_the_history_takes_the_hidden_column_from_the_middle() {
+    let _guard = FailpointGuard::new();
     for layout in ["memory", "file", "sealed before", "sealed after"] {
         let dir = tempfile::tempdir().unwrap();
         let db = match layout {

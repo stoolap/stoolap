@@ -766,7 +766,8 @@ impl SegmentedTable {
             } = reach;
             #[cfg(feature = "test-failpoints")]
             if !positioned {
-                crate::storage::failpoints::volume::volume_range_pruned(end.saturating_sub(start));
+                crate::storage::failpoints::volume::VolumeRowsLeft::here()
+                    .add(end.saturating_sub(start));
             }
 
             // VolumeScanner constructor calls mark_accessed. A side walk's
@@ -901,6 +902,8 @@ impl SegmentedTable {
 
         // Per-volume row collection closure. Returns Some(vol_rows) or None if pruned.
         let asks = self.reach_asks(&comparisons)?;
+        #[cfg(feature = "test-failpoints")]
+        let rows_left = crate::storage::failpoints::volume::VolumeRowsLeft::here();
         let process_volume =
             |(seg_id, cs): &(u64, &super::manifest::ColdSegment)| -> Result<Option<RowVec>> {
                 // The rows a read of the filter reads, decided before the
@@ -933,9 +936,7 @@ impl SegmentedTable {
                 let positions = reach.positions;
                 #[cfg(feature = "test-failpoints")]
                 if !positioned {
-                    crate::storage::failpoints::volume::volume_range_pruned(
-                        end.saturating_sub(start),
-                    );
+                    rows_left.add(end.saturating_sub(start));
                 }
 
                 let mut start = start;
