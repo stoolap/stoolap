@@ -447,6 +447,60 @@ fn a_seal_or_a_commit_inside_the_read_does_not_change_it() {
     }
 }
 
+/// An index keeps the ids of a key in pages of 512: of 2,000 hot versions a
+/// read takes the ids of about one page, and a seal or commits inside its
+/// index lookup leave its answer alone
+#[test]
+fn a_long_hot_history_is_read_by_a_page_of_its_ids() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    run(&db, CREATE);
+    run(&db, "INSERT INTO t VALUES (1, 0), (2, 0)");
+    for _ in 0..2_000 {
+        run(&db, "UPDATE t SET n = n + 1 WHERE id = 1");
+    }
+    run(&db, "DELETE FROM t WHERE id = 1");
+    let versions = versions(&db).remove(&1).unwrap();
+    assert_eq!(versions.len(), 2_001);
+    for (n, &(_, from, to)) in (0..).zip(&versions) {
+        let (ids, lookups) = (fp::hot_index_ids_read(), fp::view_index_lookups());
+        assert_eq!(read(&db, 1, from).unwrap(), [1, n, from]);
+        assert!(
+            fp::view_index_lookups() > lookups,
+            "version {n}: the view's index did not answer"
+        );
+        let ids = fp::hot_index_ids_read() - ids;
+        assert!((1..=2 * 512).contains(&ids), "version {n} took {ids} ids");
+        if n == 2_000 {
+            assert!(read(&db, 1, to).unwrap().is_empty(), "after the delete");
+        }
+    }
+    let before = versions[0].1 - 1;
+    assert!(read(&db, 1, before).unwrap().is_empty());
+
+    let commit = "UPDATE t SET n = n + 1";
+    for (n, change) in [
+        (0, commit),
+        (511, commit),
+        (512, commit),
+        (2_000, commit),
+        (1_300, "PRAGMA CHECKPOINT"),
+    ] {
+        let from = versions[n].1;
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (other, seen) = (db.clone(), std::rc::Rc::clone(&ran));
+        fp::before_removal_history_read(move || {
+            std::thread::spawn(move || run(&other, change))
+                .join()
+                .unwrap();
+            seen.set(true);
+        });
+        assert_eq!(read(&db, 1, from).unwrap(), [1, n as i64, from], "{change}");
+        assert!(ran.get(), "{change} did not run inside the index lookup");
+    }
+}
+
 /// Versions committed after the read began stand among the hot ones it
 /// searches, and it steps past them
 #[test]
@@ -487,15 +541,15 @@ fn a_read_of_a_key_ends_at_its_deadline() {
     run(&db, CREATE);
     run(&db, "INSERT INTO t VALUES (1, 0)");
     let since = numbers(&db, "SELECT MAX(valid_from) FROM t", Vec::new()).unwrap()[0];
-    for _ in 0..20 {
-        run(&db, "UPDATE t SET n = n + 1");
-    }
     let sql = format!("SELECT n FROM t AS OF TIMESTAMP {since} WHERE id = 1");
     let timed = |sql: &str| -> Result<usize, Error> {
         let rows = db.query_with_timeout(sql, (), 3_600_000)?;
         rows.map(|row| row.map(|_| 1)).sum()
     };
-    for sealed in [false, true] {
+    for (more, sealed) in [(20, false), (1_200, false), (0, true)] {
+        for _ in 0..more {
+            run(&db, "UPDATE t SET n = n + 1");
+        }
         if sealed {
             run(&db, "PRAGMA CHECKPOINT");
         }

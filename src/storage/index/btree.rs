@@ -511,6 +511,35 @@ impl Index for BTreeIndex {
         }
     }
 
+    fn equal_ids_or_bounds(&self, value: &Value, out: &mut Vec<i64>) -> Option<bool> {
+        // `out` grows with the lock released, then the key is read again
+        loop {
+            let read = (self.sorted_values.read().get(value))
+                .map_or(Ok(false), |rows| rows.copy_or_bounds_into(out));
+            match read {
+                Ok(bounds) => return Some(bounds),
+                Err(room) => out.reserve(room),
+            }
+        }
+    }
+
+    fn equal_ids_between(
+        &self,
+        value: &Value,
+        after: Option<i64>,
+        before: Option<i64>,
+        out: &mut Vec<i64>,
+    ) {
+        loop {
+            let read = (self.sorted_values.read().get(value))
+                .map_or(Ok(()), |rows| rows.copy_between_into(after, before, out));
+            match read {
+                Ok(()) => return,
+                Err(room) => out.reserve(room),
+            }
+        }
+    }
+
     fn get_row_ids_in_into(
         &self,
         members: &mut dyn Iterator<Item = &Value>,
@@ -1394,6 +1423,32 @@ mod tests {
         // "archived" should have the moved row
         let entries = index.find(&[Value::text("archived")]).unwrap();
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn a_read_of_a_key_by_bounds_starts_from_a_small_buffer() {
+        let index = create_test_index();
+        for id in 0..20_000 {
+            index.add(&[Value::Integer(7)], id, id).unwrap();
+        }
+        index.add(&[Value::Integer(8)], 20_000, 20_000).unwrap();
+        for room in [0, 16] {
+            let small = || Vec::with_capacity(room);
+            let mut bounds = small();
+            let key = Value::Integer(7);
+            assert_eq!(index.equal_ids_or_bounds(&key, &mut bounds), Some(true));
+            assert!(bounds.len() > 16 && bounds.is_sorted());
+            // Most of the key's pages lie between the two
+            let mut ids = small();
+            index.equal_ids_between(&key, Some(3), Some(19_000), &mut ids);
+            assert_eq!(ids, (4..19_000).collect::<Vec<i64>>());
+
+            let (one, none) = (Value::Integer(8), Value::Integer(9));
+            let mut ids = small();
+            assert_eq!(index.equal_ids_or_bounds(&one, &mut ids), Some(false));
+            assert_eq!(index.equal_ids_or_bounds(&none, &mut ids), Some(false));
+            assert_eq!(ids, [20_000]);
+        }
     }
 
     #[test]

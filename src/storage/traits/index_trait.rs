@@ -267,6 +267,27 @@ pub trait Index: Send + Sync {
         }
     }
 
+    /// Appends in order the row ids of `value` and answers false or, when
+    /// they are many, a few values that part them into ranges, each of which
+    /// may be no row id, and answers true: [`Self::equal_ids_between`] gives
+    /// the ids of a range. None from an index that keeps no such order
+    fn equal_ids_or_bounds(&self, value: &Value, out: &mut Vec<i64>) -> Option<bool> {
+        let _ = (value, out);
+        None
+    }
+
+    /// Appends in order the row ids of `value` above `after` and below
+    /// `before`. Asked only after [`Self::equal_ids_or_bounds`] answered
+    fn equal_ids_between(
+        &self,
+        value: &Value,
+        after: Option<i64>,
+        before: Option<i64>,
+        out: &mut Vec<i64>,
+    ) {
+        let _ = (value, after, before, out);
+    }
+
     /// Appends row IDs for `values` when the index holds at most `max` of
     /// them, and reports `OverCap` without appending anything when it holds
     /// more. An absent key is a complete answer with nothing appended.

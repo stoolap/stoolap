@@ -805,50 +805,34 @@ impl Table for MVCCTable {
     ) -> Result<Option<(i64, Row)>> {
         let schema = &self.cached_schema;
         let filter = asks.key_filter(schema);
-        let ids = match self.local().has_local_changes() {
+        let plan = match self.local().has_local_changes() {
             true => None,
-            false => (self.index_plan(&filter)).and_then(|plan| self.read_indexes(&plan, &filter)),
+            false => self.index_plan(&filter),
         };
-        let Some(mut ids) = ids else {
+        let mut around = match &plan {
+            Some(IndexPlan::Read {
+                index,
+                read: Read::Equal,
+            }) => self.ids_around_time(&**index, asks, deadline)?,
+            _ => None,
+        };
+        if around.is_none() {
+            let ids = plan.and_then(|plan| self.read_indexes(&plan, &filter));
+            around = ids.map(|mut ids| {
+                ids.sort_unstable();
+                (ids, None)
+            });
+        }
+        let Some((ids, past)) = around else {
             read_by(false);
             let rows = self.collect_visible_rows(Some(&filter), deadline)?;
             self.check_read()?;
             return asks.first_of(rows, deadline);
         };
         read_by(true);
-        if !ids.is_sorted() {
-            ids.sort_unstable();
-        }
-        let (mut low, mut high) = (0, ids.len());
-        let mut found = None;
-        while low < high {
-            // The first row at or after the middle that this read sees
-            let mid = low + (high - low) / 2;
-            let mut seen = None;
-            for (at, &id) in ids.iter().enumerate().take(high).skip(mid) {
-                deadline.charge(DeadlineSite::StorageRead, 1)?;
-                #[cfg(any(test, feature = "test-failpoints"))]
-                crate::storage::failpoints::volume::key_version_asked();
-                let version = self.version_store.get_visible_version(id, self.reader());
-                if let Some(version) = version.filter(|version| !version.is_deleted()) {
-                    let row = self.normalize_row_to_schema(version.data, schema);
-                    if asks.has_key(&row) {
-                        seen = Some((at, id, row));
-                        break;
-                    }
-                }
-            }
-            match seen {
-                Some((at, _, row)) if !asks.is_past(&row) => low = at + 1,
-                Some((_, id, row)) => {
-                    found = Some((id, row));
-                    high = mid;
-                }
-                None => high = mid,
-            }
-        }
+        let (_, found) = self.search_past(asks, &ids, deadline)?;
         self.check_read()?;
-        Ok(found)
+        Ok(found.or(past))
     }
 
     /// Answered by walking a multi-column index whose leading columns the

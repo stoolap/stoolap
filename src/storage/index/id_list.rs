@@ -64,6 +64,27 @@ impl Clone for Paged {
     }
 }
 
+/// The part of a page above `after` and below `before`
+pub(super) fn between(page: &[i64], after: Option<i64>, before: Option<i64>) -> &[i64] {
+    let end = before.map_or(page.len(), |b| page.partition_point(|&id| id < b));
+    let start = after.map_or(0, |a| page.partition_point(|&id| id <= a));
+    &page[start.min(end)..end]
+}
+
+/// Appends `parts` when `out` has room for them all; otherwise appends none
+/// and gives the room they take
+pub(super) fn fill<'a>(
+    parts: impl Iterator<Item = &'a [i64]> + Clone,
+    out: &mut Vec<i64>,
+) -> Result<(), usize> {
+    let room = parts.clone().map(<[i64]>::len).sum();
+    if out.capacity() - out.len() < room {
+        return Err(room);
+    }
+    parts.for_each(|part| out.extend_from_slice(part));
+    Ok(())
+}
+
 impl<const P: usize> Default for IdList<P> {
     fn default() -> Self {
         Self::new()
@@ -171,6 +192,48 @@ impl<const P: usize> IdList<P> {
                         break;
                     }
                 }
+            }
+        }
+    }
+
+    /// Appends the ids of a list of one page, or the key of each page: bounds
+    /// in order, each of which may be no id. Whether it gave the keys, or,
+    /// with nothing appended, the room `out` lacks: it never grows `out`
+    pub fn copy_or_bounds_into(&self, out: &mut Vec<i64>) -> Result<bool, usize> {
+        match self {
+            IdList::Inline(ids) => fill(std::iter::once(ids.as_slice()), out)?,
+            IdList::Paged(paged) => {
+                let room = paged.pages.len();
+                if out.capacity() - out.len() < room {
+                    return Err(room);
+                }
+                out.extend(paged.pages.keys());
+            }
+        }
+        Ok(matches!(self, IdList::Paged(_)))
+    }
+
+    /// Appends the ids above `after` and below `before` in order, or gives
+    /// the room `out` lacks as [`Self::copy_or_bounds_into`] does
+    pub fn copy_between_into(
+        &self,
+        after: Option<i64>,
+        before: Option<i64>,
+        out: &mut Vec<i64>,
+    ) -> Result<(), usize> {
+        match self {
+            IdList::Inline(ids) => fill(std::iter::once(between(ids, after, before)), out),
+            IdList::Paged(paged) => {
+                let from = after.and_then(|a| paged.page_of(a));
+                let start = from.map_or(Bound::Unbounded, Bound::Included);
+                let pages = (paged.pages.range((start, Bound::Unbounded)))
+                    .map(|(_, page)| page.as_slice())
+                    // The first page may hold ids below its key
+                    .take_while(|page| {
+                        before.is_none_or(|b| page.first().is_some_and(|&id| id < b))
+                    })
+                    .map(|page| between(page, after, before));
+                fill(pages, out)
             }
         }
     }
@@ -606,7 +669,39 @@ mod tests {
         assert_eq!(ids, expected);
         let back: Vec<i64> = list.iter().rev().collect();
         assert_eq!(back, expected.iter().rev().copied().collect::<Vec<_>>());
+        // Without room a read appends nothing and does not grow the buffer
+        let with_room = |read: &dyn Fn(&mut Vec<i64>) -> Result<bool, usize>| {
+            let mut out = Vec::new();
+            let paged = match read(&mut out) {
+                Ok(paged) => paged,
+                Err(room) => {
+                    assert_eq!(out.capacity(), 0);
+                    out.reserve_exact(room);
+                    let paged = read(&mut out).unwrap();
+                    assert_eq!((out.len(), out.capacity()), (room, room));
+                    paged
+                }
+            };
+            (paged, out)
+        };
+        let (paged, bounds) = with_room(&|out| list.copy_or_bounds_into(out));
+        assert_eq!(paged, matches!(list, IdList::Paged(_)));
+        let some = |at: usize| expected.get(at).copied();
+        for (after, before) in [
+            (None, None),
+            (None, bounds.first().copied()),
+            (bounds.last().copied(), None),
+            (some(expected.len() / 3), some(expected.len() / 2)),
+            (some(1), some(0)),
+        ] {
+            let (_, between) =
+                with_room(&|out| list.copy_between_into(after, before, out).map(|()| true));
+            let inside = |id: &i64| after.is_none_or(|a| *id > a) && before.is_none_or(|b| *id < b);
+            let model: Vec<i64> = expected.iter().copied().filter(inside).collect();
+            assert_eq!(between, model, "{after:?} to {before:?}");
+        }
         let IdList::Paged(paged) = list else {
+            assert_eq!(bounds, expected);
             return;
         };
         assert!(
