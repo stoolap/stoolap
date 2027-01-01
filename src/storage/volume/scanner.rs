@@ -855,6 +855,7 @@ impl VolumeScanner {
                     group_rows: super::column::ROW_GROUP_SIZE,
                     file_identity: std::sync::OnceLock::new(),
                     legacy_timestamps: Vec::new(),
+                    bounds_of_cells: true,
                 }),
                 blooms: Arc::default(),
                 unique_indices: std::sync::Arc::new(super::writer::UniqueIndexes::new(

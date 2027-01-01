@@ -427,7 +427,7 @@ fn a_storage_write_over_sealed_rows_stops_and_leaves_no_row_or_claim() {
     }
     // Reads of the sealed rows, each stopped inside them: a read charges its
     // hot rows once before them, which the deadline lets pass; an aggregate
-    // charges only its sealed rows
+    // charges only its sealed rows, or the statistics that answer for them
     let reads = [
         (
             DeadlineSite::StorageRead,
@@ -437,6 +437,11 @@ fn a_storage_write_over_sealed_rows_stops_and_leaves_no_row_or_claim() {
         (
             DeadlineSite::StorageAggregate,
             "SELECT k, SUM(v) FROM s GROUP BY k",
+            None,
+        ),
+        (
+            DeadlineSite::StorageAggregate,
+            "SELECT SUM(v) FROM s WHERE k >= 1",
             None,
         ),
         (

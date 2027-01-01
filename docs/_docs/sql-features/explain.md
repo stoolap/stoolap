@@ -796,8 +796,9 @@ Paths: scan.index, join.index_nested_loop
 | `aggregate` | `stats`, `index_bound`, `index_count`, `storage_filtered`, `storage_grouped`, `streaming_group_by`, `hash_groups`, `global_scan`, `prepared_block`, `general` |
 | `join` | `index_nested_loop`, `batch_index_nested_loop`, `grouped_index_join`, `limit_hash`, `parallel_hash`, `hash`, `nested_loop` |
 | `distinct` | `rows`, `values`, `scan` |
+| `volume` | what an aggregate under a WHERE left unread in the sealed volumes because a zone map showed that every row passes: `condition_proved` a condition tested on no row of a volume, `statistics` the rows of a volume with no condition left to test, answered by the statistics it keeps. A volume file written by v0.4.2 or earlier proves no condition, and under a WHERE its statistics answer only a count, until compaction rewrites it |
 
-A run's first execution of a statement can take another path than the runs after it, which read the plan the first one held. The line lists the paths taken on the thread that runs the statement, a subquery's reads included, and a statement none of whose reads is named prints no `Paths:` line. Rows sealed to volumes are read by their zone maps, bloom filters and side files, which no path names: on a table whose rows are all sealed, `scan.seq` is the read of its empty in-memory part.
+A run's first execution of a statement can take another path than the runs after it, which read the plan the first one held. The line lists the paths taken on the thread that runs the statement, a subquery's reads included, and a statement none of whose reads is named prints no `Paths:` line. Rows sealed to volumes are read by their zone maps, bloom filters and side files, which no path but those of `volume` names: on a table whose rows are all sealed, `scan.seq` is the read of its empty in-memory part.
 
 ### Subqueries
 

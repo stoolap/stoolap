@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use crate::common::SmartString;
 use crate::core::value::cmp_i64_f64;
-use crate::core::{DataType, Value};
+use crate::core::{DataType, Operator, Value};
 
 /// A dictionary column, the local index a caller's window starts at in it,
 /// and the id looked for
@@ -1150,6 +1150,28 @@ impl ZoneMap {
             .map(|o| o != std::cmp::Ordering::Less)
             .unwrap_or(true);
         above_min && below_max
+    }
+
+    /// Whether the bounds show that every row passes `column op value`: a
+    /// bound that passes stands for the cells on its side. False when they
+    /// do not show it: a NULL or a NaN among the rows, bounds of another
+    /// type than `value`, or an operator not named here
+    #[inline]
+    pub fn all_pass(&self, op: Operator, value: &Value, nans: bool) -> bool {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        if nans || self.null_count > 0 {
+            return false;
+        }
+        let min = || self.min.plain_cmp(value);
+        let max = || self.max.plain_cmp(value);
+        match op {
+            Operator::Eq => min() == Some(Equal) && max() == Some(Equal),
+            Operator::Gt => min() == Some(Greater),
+            Operator::Gte => matches!(min(), Some(Greater | Equal)),
+            Operator::Lt => max() == Some(Less),
+            Operator::Lte => matches!(max(), Some(Less | Equal)),
+            _ => false,
+        }
     }
 }
 

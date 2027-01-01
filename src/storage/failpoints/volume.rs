@@ -1040,6 +1040,32 @@ pub(crate) fn scan_path_taken(index: usize) {
 }
 
 thread_local! {
+    static PROOF_PATHS_TAKEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The name of everything a storage aggregate leaves unread by a zone map's proof
+pub fn proof_paths() -> Vec<&'static str> {
+    crate::storage::scan_path::ProofPath::ALL
+        .iter()
+        .map(|path| path.name())
+        .collect()
+}
+
+/// The proof paths this thread's statements took since the last call
+pub fn take_proof_paths() -> Vec<&'static str> {
+    let taken = PROOF_PATHS_TAKEN.with(|taken| taken.replace(0));
+    crate::storage::scan_path::ProofPath::ALL
+        .iter()
+        .filter(|path| taken & (1 << **path as u32) != 0)
+        .map(|path| path.name())
+        .collect()
+}
+
+pub(crate) fn proof_paths_marked(marked: u32) {
+    PROOF_PATHS_TAKEN.with(|taken| taken.set(taken.get() | marked));
+}
+
+thread_local! {
     static EQUALITY_KEY_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 

@@ -25,6 +25,7 @@ use crate::parser::ast::{Expression, GroupByModifier, SelectStatement};
 use crate::planner::GlobalSource;
 use crate::storage::expression::Expression as StorageExpr;
 use crate::storage::mvcc::version_store::{AggregateCall, AggregateInput, AggregateOp, GroupBy};
+use crate::storage::scan_path::ProofPath;
 use crate::storage::traits::transaction::{StatementTable, TableUse};
 use crate::storage::traits::{Index, QueryResult, Table};
 
@@ -485,6 +486,7 @@ impl Executor {
         if !groups.sums_in_any_order() {
             return Ok(None);
         }
+        ProofPath::note(groups.read_marks());
         // The one group of an aggregation without GROUP BY, there with no rows
         Ok(groups
             .into_rows()?

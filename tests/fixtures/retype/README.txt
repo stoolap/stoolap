@@ -70,6 +70,21 @@ unversioned_old_typed from a run before step 12 was added, and
 name_dropped_after_reopen from a seventh run; the other outputs of the
 later runs were not kept.
 
+retyped_before_seal comes from the release tag v0.4.2 (commit d2bf2b10),
+program before_seal_generator.rs.txt placed at
+examples/retyped_before_seal.rs and run as
+
+    cargo run --locked --example retyped_before_seal -- <out>
+
+That release changed a column's type without its hot rows, and a seal stored
+a value of the old type as zero while it took the volume's bounds and
+statistics from the value.
+
+13. retyped_before_seal: t (x INTEGER) with row (1, 7), MODIFY COLUMN x
+    FLOAT, rows (2, 6.5) and (3, 8.5); f (x FLOAT) with row (1, 7.5), MODIFY
+    COLUMN x INTEGER, rows (2, 6) and (3, 8); each table sealed into one V4
+    volume, closed. The cells of row 1 hold 0, the bounds and sums 7 and 7.5.
+
 SHA-256 of every file:
 
 42a9d1b7dd9c2de29ca18704a2776fe0b563d00693dd6cc31663e91ff1a46938  colliding_volumes/volumes/t/manifest.bin
@@ -115,3 +130,9 @@ a80a420a65d6b0cbdd629e8227327ea2c91168663c12e043e2fcb8c9a6162b46  unversioned_ol
 cce2c440f10a27fa60c4ef29ee75a95aefba252261af220a1db589363622c711  name_dropped_after_reopen/volumes/t/vol_00065dba8bb76933.vol
 8324c8de2ed867e321488f428dbb7c96b5ea3de19ce47fb1ff11f282e4b7ea75  name_dropped_after_reopen/wal/checkpoint.meta
 81ab2c894d192c9f172cda679669c5c8a3ed9f98bbae548c5f57d294ab159d4c  name_dropped_after_reopen/wal/wal-20261013-153409-lsn-16.log
+85ff9cab31db4bb2ef7368d3d2c01213c0e8434903811b1c647516a777ad9be5  retyped_before_seal/volumes/f/manifest.bin
+2406369ac9e13cfe2919d9998b13ab76628615f88f4cb1805bdd80a82a7f51f1  retyped_before_seal/volumes/f/vol_000663f4069b6b36.vol
+682182883d9ef4ecb24feea90721e5d8b3f68df716e109eeeebce5a2c756a50f  retyped_before_seal/volumes/t/manifest.bin
+512e7f74a42d8a547b24830ba46240a293a58f752c6ee579ce16651465088eb4  retyped_before_seal/volumes/t/vol_000663f4069b7247.vol
+065f666ef658cda3cf5a72cd60f41cda577af13c82cd083236a7b0e0b7c6dadd  retyped_before_seal/wal/checkpoint.meta
+4eec2ab240625772790d372d76f04ef08161e519c61b22c9b3d94bd0dc2609d8  retyped_before_seal/wal/wal_00000001-20261231-203954-lsn-22.log

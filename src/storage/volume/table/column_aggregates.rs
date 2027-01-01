@@ -106,26 +106,9 @@ impl SegmentedTable {
                         None
                     };
                     if let Some(pi) = phys {
-                        if pi < cs.volume.meta.stats.columns.len() {
-                            // The stats leave NaN out; SUM and AVG take it in
-                            let Some(nans) = cs.volume.meta.nan_count(pi) else {
-                                stats_cover = false;
-                                break;
-                            };
-                            let stats = &cs.volume.meta.stats.columns[pi];
-                            let (int_part, float_part) = stats.sum_parts();
-                            let infinite =
-                                |v: &Value| matches!(v, Value::Float(f) if f.is_infinite());
-                            let non_finite = infinite(&stats.min) || infinite(&stats.max);
-                            cold.add_bounded_parts(
-                                (int_part, float_part, stats.magnitude_bound()),
-                                as_float,
-                                non_finite,
-                                stats.numeric_count,
-                            );
-                            if nans > 0 {
-                                cold.add_parts(0, f64::NAN, true, true, nans);
-                            }
+                        if !cs.volume.meta.add_stats_sum(pi, as_float, &mut cold) {
+                            stats_cover = false;
+                            break;
                         }
                     } else {
                         add_default(&mut cold, cs.volume.meta.row_count as u64);
@@ -267,7 +250,6 @@ impl SegmentedTable {
                 if self.seal_moved(generation) {
                     return Ok(None);
                 }
-                let nan = Value::Float(f64::NAN);
                 let mut stats_cover = true;
                 for cs in segs.values() {
                     let vol = &cs.volume;
@@ -281,23 +263,11 @@ impl SegmentedTable {
                         None
                     };
                     let vol_min = if let Some(pi) = phys {
-                        if pi < vol.meta.stats.columns.len() {
-                            let m = &vol.meta.stats.columns[pi].min;
-                            // The stats leave NaN out; it is the minimum only alone
-                            let Some(nans) = vol.meta.nan_count(pi) else {
-                                stats_cover = false;
-                                break;
-                            };
-                            if !m.is_null() {
-                                Some(m)
-                            } else if nans > 0 {
-                                Some(&nan)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
+                        let Some(least) = vol.meta.stats_min(pi) else {
+                            stats_cover = false;
+                            break;
+                        };
+                        least
                     } else if has_non_null_default && vol.meta.row_count > 0 {
                         Some(&default_val)
                     } else {
@@ -541,7 +511,6 @@ impl SegmentedTable {
                 if self.seal_moved(generation) {
                     return Ok(None);
                 }
-                let nan = Value::Float(f64::NAN);
                 let mut stats_cover = true;
                 for cs in segs.values() {
                     let vol = &cs.volume;
@@ -555,23 +524,11 @@ impl SegmentedTable {
                         None
                     };
                     let vol_max = if let Some(pi) = phys {
-                        if pi < vol.meta.stats.columns.len() {
-                            let m = &vol.meta.stats.columns[pi].max;
-                            // The stats leave NaN out; any NaN is the maximum
-                            let Some(nans) = vol.meta.nan_count(pi) else {
-                                stats_cover = false;
-                                break;
-                            };
-                            if nans > 0 {
-                                Some(&nan)
-                            } else if m.is_null() {
-                                None
-                            } else {
-                                Some(m)
-                            }
-                        } else {
-                            None
-                        }
+                        let Some(greatest) = vol.meta.stats_max(pi) else {
+                            stats_cover = false;
+                            break;
+                        };
+                        greatest
                     } else if has_non_null_default && vol.meta.row_count > 0 {
                         Some(&default_val)
                     } else {

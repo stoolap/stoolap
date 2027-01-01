@@ -86,3 +86,4 @@ mod sum_exact_integer_test;
 mod sum_float_overflow_test;
 mod time_bucket_keys_test;
 mod ungrouped_column_rule_test;
+mod zone_proof_test;

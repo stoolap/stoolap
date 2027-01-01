@@ -1193,6 +1193,8 @@ pub(crate) struct VolumeMetadata {
     pub row_id_column: Option<usize>,
     /// `VolumeMeta::legacy_timestamps`
     pub legacy_timestamps: Vec<usize>,
+    /// `VolumeMeta::bounds_of_cells`
+    pub bounds_of_cells: bool,
 }
 
 /// The columns among `nanos`, those whose cells are nanoseconds since the
@@ -1644,6 +1646,7 @@ pub(crate) fn deserialize_volume_metadata(data: &[u8]) -> io::Result<VolumeMetad
         column_name_map,
         row_id_column: None,
         legacy_timestamps,
+        bounds_of_cells: false,
     })
 }
 
@@ -2166,6 +2169,7 @@ pub(crate) fn v5_metadata_from_sections(
             column_name_map,
             row_id_column,
             legacy_timestamps,
+            bounds_of_cells: true,
         },
         bounds,
     })

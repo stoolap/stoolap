@@ -1,0 +1,92 @@
+2	7e2c309459fcc6e9	hidden: SELECT COUNT(*), COUNT(n), SUM(a), AVG(a), MIN(a), MAX(a), COUNT(x), MIN(x), MAX(x), MIN(ts), MAX(ts) FROM z WHERE id >= 1
+2	589dee56d40c34e5	hidden: SELECT COUNT(*), SUM(a) FROM z WHERE a < 50
+2	06598a5c717a5527	hidden: SELECT COUNT(*), SUM(a) FROM z WHERE a < 50 AND s = 'one'
+2	955c2e0320aa93bb	hidden: SELECT COUNT(*), SUM(a) FROM z WHERE f <= 1000
+2	ed81143a0d9505fe	hidden: SELECT COUNT(*), SUM(a) FROM z WHERE f >= 0
+2	ed81143a0d9505fe	hidden: SELECT COUNT(*), SUM(a) FROM z WHERE id <> 0
+2	b9a9d4042035bd7f	hidden: SELECT COUNT(*), SUM(a) FROM z WHERE id >= 1 AND a * 2 < 50
+2	589dee56d40c34e5	hidden: SELECT COUNT(*), SUM(a) FROM z WHERE id >= 1 AND a < 50
+2	4b65b5f1b366aa69	hidden: SELECT COUNT(*), SUM(a) FROM z WHERE id >= 1 AND a < k
+2	30738bac7c9a7ea9	hidden: SELECT COUNT(*), SUM(a) FROM z WHERE k = 7
+2	47ea7dfb0b9f43b5	hidden: SELECT COUNT(*), SUM(a) FROM z WHERE m <= 1000
+2	1ccfae52a0328e5b	hidden: SELECT COUNT(*), SUM(a) FROM z WHERE n <= 1000
+2	30738bac7c9a7ea9	hidden: SELECT COUNT(*), SUM(a) FROM z WHERE s = 'one'
+2	169edf23d630d1b7	hidden: SELECT COUNT(*), SUM(a), MAX(id) FROM z WHERE id <= 100050
+2	1bb19a8601811ab1	hidden: SELECT COUNT(*), SUM(a), MIN(x) FROM z WHERE id <= 70000
+2	13d1f21a845d89c8	hidden: SELECT COUNT(*), SUM(n), MIN(n), AVG(n) FROM z WHERE ts >= TIMESTAMP '2024-01-01 00:00:00' AND x <= 1000000
+2	f23625417297a337	hidden: SELECT COUNT(*), SUM(x), AVG(x) FROM z WHERE id >= 1
+2	5afe30557eb3ec85	hidden: SELECT COUNT(f), SUM(f) FROM z WHERE id >= 1
+2	89a0e4cbe15f5b72	hidden: SELECT MIN(f), MAX(f) FROM z WHERE id >= 1
+2	8f2fc748caf4e62f	hidden: SELECT SUM(a + 1) FROM z WHERE id >= 1
+4	e6f9496a808f6421	hidden: SELECT g, COUNT(*), SUM(a) FROM z WHERE id <= 70000 GROUP BY g ORDER BY g
+5	c353b8c7eb729287	hidden: SELECT g, COUNT(*), SUM(a) FROM z WHERE id >= 1 GROUP BY g ORDER BY g
+5	5453baf803914151	hidden: SELECT g, FIRST(a ORDER BY id), LAST(a ORDER BY id) FROM z WHERE id >= 1 GROUP BY g ORDER BY g
+2	1600673201219d11	sealed and hot: SELECT COUNT(*), COUNT(n), SUM(a), AVG(a), MIN(a), MAX(a), COUNT(x), MIN(x), MAX(x), MIN(ts), MAX(ts) FROM z WHERE id >= 1
+2	ac3ecd34bd19954f	sealed and hot: SELECT COUNT(*), SUM(a) FROM z WHERE a < 50
+2	6524711b11da2da2	sealed and hot: SELECT COUNT(*), SUM(a) FROM z WHERE a < 50 AND s = 'one'
+2	7a3d766ae50d4693	sealed and hot: SELECT COUNT(*), SUM(a) FROM z WHERE f <= 1000
+2	142f67ac10356988	sealed and hot: SELECT COUNT(*), SUM(a) FROM z WHERE f >= 0
+2	142f67ac10356988	sealed and hot: SELECT COUNT(*), SUM(a) FROM z WHERE id <> 0
+2	97d8cda7abca3c21	sealed and hot: SELECT COUNT(*), SUM(a) FROM z WHERE id >= 1 AND a * 2 < 50
+2	ac3ecd34bd19954f	sealed and hot: SELECT COUNT(*), SUM(a) FROM z WHERE id >= 1 AND a < 50
+2	7772871ac01700a0	sealed and hot: SELECT COUNT(*), SUM(a) FROM z WHERE id >= 1 AND a < k
+2	e1d2fa951bc0d714	sealed and hot: SELECT COUNT(*), SUM(a) FROM z WHERE k = 7
+2	f75a504252f5f68a	sealed and hot: SELECT COUNT(*), SUM(a) FROM z WHERE m <= 1000
+2	ca6798fe460a5117	sealed and hot: SELECT COUNT(*), SUM(a) FROM z WHERE n <= 1000
+2	e1d2fa951bc0d714	sealed and hot: SELECT COUNT(*), SUM(a) FROM z WHERE s = 'one'
+2	bb5370b8f94519e1	sealed and hot: SELECT COUNT(*), SUM(a), MAX(id) FROM z WHERE id <= 100050
+2	dceeb9e01b2c07a1	sealed and hot: SELECT COUNT(*), SUM(a), MIN(x) FROM z WHERE id <= 70000
+2	bb5b0c43af754db3	sealed and hot: SELECT COUNT(*), SUM(n), MIN(n), AVG(n) FROM z WHERE ts >= TIMESTAMP '2024-01-01 00:00:00' AND x <= 1000000
+2	4461375d920471be	sealed and hot: SELECT COUNT(*), SUM(x), AVG(x) FROM z WHERE id >= 1
+2	28f48a3da190f5ad	sealed and hot: SELECT COUNT(f), SUM(f) FROM z WHERE id >= 1
+2	89a0e4cbe15f5b72	sealed and hot: SELECT MIN(f), MAX(f) FROM z WHERE id >= 1
+2	945c1866fe4bbf04	sealed and hot: SELECT SUM(a + 1) FROM z WHERE id >= 1
+4	a846e0278b149020	sealed and hot: SELECT g, COUNT(*), SUM(a) FROM z WHERE id <= 70000 GROUP BY g ORDER BY g
+5	bc512b4aef7c506a	sealed and hot: SELECT g, COUNT(*), SUM(a) FROM z WHERE id >= 1 GROUP BY g ORDER BY g
+5	7602976e5b4304cf	sealed and hot: SELECT g, FIRST(a ORDER BY id), LAST(a ORDER BY id) FROM z WHERE id >= 1 GROUP BY g ORDER BY g
+2	fabf5cd19f32728b	sealed: SELECT COUNT(*), COUNT(n), SUM(a), AVG(a), MIN(a), MAX(a), COUNT(x), MIN(x), MAX(x), MIN(ts), MAX(ts) FROM z WHERE id >= 1
+2	6524711b11da2da2	sealed: SELECT COUNT(*), SUM(a) FROM z WHERE a < 50
+2	6524711b11da2da2	sealed: SELECT COUNT(*), SUM(a) FROM z WHERE a < 50 AND s = 'one'
+2	7a3d766ae50d4693	sealed: SELECT COUNT(*), SUM(a) FROM z WHERE f <= 1000
+2	e1d2fa951bc0d714	sealed: SELECT COUNT(*), SUM(a) FROM z WHERE f >= 0
+2	e1d2fa951bc0d714	sealed: SELECT COUNT(*), SUM(a) FROM z WHERE id <> 0
+2	7aedb65b5c9cfe3a	sealed: SELECT COUNT(*), SUM(a) FROM z WHERE id >= 1 AND a * 2 < 50
+2	6524711b11da2da2	sealed: SELECT COUNT(*), SUM(a) FROM z WHERE id >= 1 AND a < 50
+2	e9781407da81e1e6	sealed: SELECT COUNT(*), SUM(a) FROM z WHERE id >= 1 AND a < k
+2	e1d2fa951bc0d714	sealed: SELECT COUNT(*), SUM(a) FROM z WHERE k = 7
+2	ee5e2bb683ba0e47	sealed: SELECT COUNT(*), SUM(a) FROM z WHERE m <= 1000
+2	ca6798fe460a5117	sealed: SELECT COUNT(*), SUM(a) FROM z WHERE n <= 1000
+2	e1d2fa951bc0d714	sealed: SELECT COUNT(*), SUM(a) FROM z WHERE s = 'one'
+2	bb5370b8f94519e1	sealed: SELECT COUNT(*), SUM(a), MAX(id) FROM z WHERE id <= 100050
+2	dceeb9e01b2c07a1	sealed: SELECT COUNT(*), SUM(a), MIN(x) FROM z WHERE id <= 70000
+2	bb5b0c43af754db3	sealed: SELECT COUNT(*), SUM(n), MIN(n), AVG(n) FROM z WHERE ts >= TIMESTAMP '2024-01-01 00:00:00' AND x <= 1000000
+2	b6ec22dd4344fb45	sealed: SELECT COUNT(*), SUM(x), AVG(x) FROM z WHERE id >= 1
+2	98212971dc84dcaa	sealed: SELECT COUNT(f), SUM(f) FROM z WHERE id >= 1
+2	89a0e4cbe15f5b72	sealed: SELECT MIN(f), MAX(f) FROM z WHERE id >= 1
+2	9dc8b50fba709f70	sealed: SELECT SUM(a + 1) FROM z WHERE id >= 1
+4	a846e0278b149020	sealed: SELECT g, COUNT(*), SUM(a) FROM z WHERE id <= 70000 GROUP BY g ORDER BY g
+4	f5f3495888792bba	sealed: SELECT g, COUNT(*), SUM(a) FROM z WHERE id >= 1 GROUP BY g ORDER BY g
+4	d96a7792566353a0	sealed: SELECT g, FIRST(a ORDER BY id), LAST(a ORDER BY id) FROM z WHERE id >= 1 GROUP BY g ORDER BY g
+2	e6533cb6d9cceb68	transaction: SELECT COUNT(*), COUNT(n), SUM(a), AVG(a), MIN(a), MAX(a), COUNT(x), MIN(x), MAX(x), MIN(ts), MAX(ts) FROM z WHERE id >= 1
+2	8c35b48e02732301	transaction: SELECT COUNT(*), SUM(a) FROM z WHERE a < 50
+2	5d73296e7ab9faaa	transaction: SELECT COUNT(*), SUM(a) FROM z WHERE a < 50 AND s = 'one'
+2	3d245a1b63468606	transaction: SELECT COUNT(*), SUM(a) FROM z WHERE f <= 1000
+2	8ef9a95518f79168	transaction: SELECT COUNT(*), SUM(a) FROM z WHERE f >= 0
+2	8ef9a95518f79168	transaction: SELECT COUNT(*), SUM(a) FROM z WHERE id <> 0
+2	ed48eed044c6b3f5	transaction: SELECT COUNT(*), SUM(a) FROM z WHERE id >= 1 AND a * 2 < 50
+2	8c35b48e02732301	transaction: SELECT COUNT(*), SUM(a) FROM z WHERE id >= 1 AND a < 50
+2	ed7276a3a8744b62	transaction: SELECT COUNT(*), SUM(a) FROM z WHERE id >= 1 AND a < k
+2	70b2bec3ab018f48	transaction: SELECT COUNT(*), SUM(a) FROM z WHERE k = 7
+2	487d5197ffd3e0ca	transaction: SELECT COUNT(*), SUM(a) FROM z WHERE m <= 1000
+2	b9fa40f83e0e0013	transaction: SELECT COUNT(*), SUM(a) FROM z WHERE n <= 1000
+2	70b2bec3ab018f48	transaction: SELECT COUNT(*), SUM(a) FROM z WHERE s = 'one'
+2	ff04e66a64e9570b	transaction: SELECT COUNT(*), SUM(a), MAX(id) FROM z WHERE id <= 100050
+2	c8e041b0d3647611	transaction: SELECT COUNT(*), SUM(a), MIN(x) FROM z WHERE id <= 70000
+2	38a5da768c9d1c11	transaction: SELECT COUNT(*), SUM(n), MIN(n), AVG(n) FROM z WHERE ts >= TIMESTAMP '2024-01-01 00:00:00' AND x <= 1000000
+2	bd911e8c4e6a77f3	transaction: SELECT COUNT(*), SUM(x), AVG(x) FROM z WHERE id >= 1
+2	9ec79880b9717852	transaction: SELECT COUNT(f), SUM(f) FROM z WHERE id >= 1
+2	89a0e4cbe15f5b72	transaction: SELECT MIN(f), MAX(f) FROM z WHERE id >= 1
+2	895efcfc57463303	transaction: SELECT SUM(a + 1) FROM z WHERE id >= 1
+4	3b5c2677d7c18188	transaction: SELECT g, COUNT(*), SUM(a) FROM z WHERE id <= 70000 GROUP BY g ORDER BY g
+5	58797d940e66d814	transaction: SELECT g, COUNT(*), SUM(a) FROM z WHERE id >= 1 GROUP BY g ORDER BY g
+5	a5c1c3dc8aa82e11	transaction: SELECT g, FIRST(a ORDER BY id), LAST(a ORDER BY id) FROM z WHERE id >= 1 GROUP BY g ORDER BY g

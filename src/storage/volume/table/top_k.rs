@@ -870,8 +870,13 @@ impl SegmentedTable {
                     break;
                 }
                 let (seg_id, cs) = &volumes[i];
-                let (should_skip, mut narrow_start, mut narrow_end) =
-                    Self::prune_volume(&cs.volume, &cs.mapping, &comparisons, &bloom_hashes)?;
+                let (should_skip, mut narrow_start, mut narrow_end) = Self::prune_volume(
+                    &cs.volume,
+                    &cs.mapping,
+                    &comparisons,
+                    &bloom_hashes,
+                    false,
+                )?;
                 if should_skip {
                     continue;
                 }
@@ -885,8 +890,13 @@ impl SegmentedTable {
                     };
                     // Only a loaded volume can narrow the range through the sorted
                     // columns' binary search; a warm one already did above
-                    (_, narrow_start, narrow_end) =
-                        Self::prune_volume(&loaded, &cs.mapping, &comparisons, &bloom_hashes)?;
+                    (_, narrow_start, narrow_end) = Self::prune_volume(
+                        &loaded,
+                        &cs.mapping,
+                        &comparisons,
+                        &bloom_hashes,
+                        false,
+                    )?;
                     &loaded
                 } else {
                     &cs.volume

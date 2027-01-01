@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 /// Every read a statement's scan takes of its table, and the thread pool
 /// judging its WHERE on the rows read. Each notes, under test-failpoints,
 /// that it read them, for the equivalence test against recorded answers,
@@ -59,4 +61,50 @@ impl ScanPath {
         ScanPath::IndexStreamed,
         ScanPath::IndexWalked,
     ];
+}
+
+/// What a storage aggregate leaves unread because a zone map shows that
+/// every row passes a condition of the WHERE. Noted as [`ScanPath`] is
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProofPath {
+    /// A condition every row of a volume passes, tested on none of them
+    Condition,
+    /// The rows of a volume with no condition left, answered by its statistics
+    Statistics,
+}
+
+impl ProofPath {
+    pub(crate) const ALL: [ProofPath; 2] = [ProofPath::Condition, ProofPath::Statistics];
+
+    /// Marks the path in `taken`, which the volumes of a read share
+    #[inline]
+    pub(crate) fn took(self, taken: &AtomicU32) {
+        taken.fetch_or(1 << self as u32, Ordering::Relaxed);
+    }
+
+    /// Notes the paths marked in `taken`, the marks of the groups a statement
+    /// answers from, on the statement's own thread
+    #[inline]
+    pub(crate) fn note(taken: u32) {
+        if taken != 0 {
+            Self::note_marked(taken);
+        }
+    }
+
+    fn note_marked(taken: u32) {
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::volume::proof_paths_marked(taken);
+        for path in Self::ALL {
+            if taken & (1 << path as u32) != 0 {
+                crate::common::path_trace::note("volume", path.name());
+            }
+        }
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            ProofPath::Condition => "condition_proved",
+            ProofPath::Statistics => "statistics",
+        }
+    }
 }
