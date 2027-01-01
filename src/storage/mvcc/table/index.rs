@@ -541,6 +541,8 @@ impl MVCCTable {
                 crate::storage::failpoints::mvcc::hot_index_ids_add(ids.len());
                 ids.clear();
                 let end = first.as_ref().map(|(id, _)| *id);
+                #[cfg(feature = "test-failpoints")]
+                crate::storage::failpoints::mvcc::key_page_read_next();
                 index.equal_ids_between(&key, before, end, &mut ids);
                 past = first;
             }

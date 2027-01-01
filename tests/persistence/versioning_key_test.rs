@@ -448,8 +448,7 @@ fn a_seal_or_a_commit_inside_the_read_does_not_change_it() {
 }
 
 /// An index keeps the ids of a key in pages of 512: of 2,000 hot versions a
-/// read takes the ids of about one page, and a seal or commits inside its
-/// index lookup leave its answer alone
+/// read takes the ids of about one page
 #[test]
 fn a_long_hot_history_is_read_by_a_page_of_its_ids() {
     let _guard = FailpointGuard::new();
@@ -478,26 +477,113 @@ fn a_long_hot_history_is_read_by_a_page_of_its_ids() {
     }
     let before = versions[0].1 - 1;
     assert!(read(&db, 1, before).unwrap().is_empty());
+}
 
-    let commit = "UPDATE t SET n = n + 1";
-    for (n, change) in [
-        (0, commit),
-        (511, commit),
-        (512, commit),
-        (2_000, commit),
-        (1_300, "PRAGMA CHECKPOINT"),
-    ] {
-        let from = versions[n].1;
-        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
-        let (other, seen) = (db.clone(), std::rc::Rc::clone(&ran));
-        fp::before_removal_history_read(move || {
-            std::thread::spawn(move || run(&other, change))
+fn change_key_one(db: &Database, times: usize) {
+    for _ in 0..times {
+        run(db, "UPDATE t SET n = n + 1 WHERE id = 1");
+    }
+}
+
+/// A history of several pages gives the recorded answers
+#[test]
+fn a_key_of_several_id_pages_gives_the_recorded_answers() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    run(&db, CREATE);
+    run(&db, "INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)");
+    let since = numbers(&db, "SELECT MAX(valid_from) FROM t", Vec::new()).unwrap()[0];
+    change_key_one(&db, 1_300);
+    run(&db, "UPDATE t SET n = n + 1 WHERE id <> 1");
+    run(&db, "DELETE FROM t WHERE id = 3");
+    run(&db, "INSERT INTO t VALUES (3, 7)");
+    let paged = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = std::rc::Rc::clone(&paged);
+    fp::before_key_page_read(move || seen.set(true));
+    // The bounds of three pages, then one page
+    check(&db, since, 16, "hot in pages");
+    assert!(paged.get(), "no read took a page of the key's ids");
+}
+
+/// A seal that takes the key's hot versions away inside the index lookup,
+/// between its two reads of the ids or after them, leaves the answer alone
+#[test]
+fn a_seal_inside_the_index_lookup_does_not_change_the_read() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    run(&db, CREATE);
+    run(&db, "INSERT INTO t VALUES (1, 0), (2, 0)");
+    // While the history has no volume a read holds its seal fence
+    run(&db, "DELETE FROM t WHERE id = 2");
+    run(&db, "PRAGMA CHECKPOINT");
+    let history = db.engine().get_version_store("t_history").unwrap();
+    for (round, between_reads) in [true, false].into_iter().enumerate() {
+        change_key_one(&db, 1_100);
+        let n = round * 1_100 + 700;
+        let from = versions(&db)[&1][n].1;
+        let left = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (other, seen, store) = (db.clone(), left.clone(), history.clone());
+        let seal = move || {
+            let before = store.committed_row_count();
+            std::thread::spawn(move || run(&other, "PRAGMA CHECKPOINT"))
                 .join()
                 .unwrap();
-            seen.set(true);
-        });
-        assert_eq!(read(&db, 1, from).unwrap(), [1, n as i64, from], "{change}");
-        assert!(ran.get(), "{change} did not run inside the index lookup");
+            seen.set(Some((before, store.committed_row_count())));
+        };
+        match between_reads {
+            true => fp::before_key_page_read(seal),
+            false => fp::before_removal_history_read(seal),
+        }
+        assert_eq!(read(&db, 1, from).unwrap(), [1, n as i64, from]);
+        assert_eq!(left.get(), Some((1_100, 0)), "hot before and after");
+    }
+}
+
+/// Commits that add a page of versions of the key after its page bounds are
+/// read and before its ids are leave the answer alone
+#[test]
+fn commits_between_the_reads_of_a_keys_ids_do_not_change_it() {
+    const MORE: usize = 600;
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    run(&db, CREATE);
+    run(&db, "INSERT INTO t VALUES (1, 0)");
+    change_key_one(&db, 1_100);
+    // The last page's first version answers from its bound; past it the read
+    // takes every id to the end, the new ones too
+    for place in ["before the bound", "the bound", "after the bound", "newest"] {
+        let held = versions(&db).remove(&1).unwrap();
+        let bound = (held.len() - 1) / 512 * 512;
+        let (n, added) = match place {
+            "before the bound" => (bound - 1, 0),
+            "the bound" => (bound, 0),
+            "after the bound" => (bound + 1, MORE),
+            _ => (held.len() - 1, MORE),
+        };
+        let from = held[n].1;
+        let ids_read = |more: usize| {
+            let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+            let (other, seen) = (db.clone(), ran.clone());
+            fp::before_key_page_read(move || {
+                std::thread::spawn(move || change_key_one(&other, more))
+                    .join()
+                    .unwrap();
+                seen.set(true);
+            });
+            let (ids, lookups) = (fp::hot_index_ids_read(), fp::view_index_lookups());
+            assert_eq!(read(&db, 1, from).unwrap(), [1, n as i64, from], "{place}");
+            assert!(ran.get(), "{place}: nothing ran between the reads");
+            assert!(
+                fp::view_index_lookups() > lookups,
+                "{place}: the view's index did not answer"
+            );
+            fp::hot_index_ids_read() - ids
+        };
+        let quiet = ids_read(0);
+        assert_eq!(ids_read(MORE), quiet + added, "{place}: ids read");
     }
 }
 
