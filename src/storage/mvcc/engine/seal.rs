@@ -123,9 +123,8 @@ impl MVCCEngine {
     }
 
     /// Marks one table's volumes idle and evicts them to metadata-only, so a
-    /// test can read through the reload path. The epochs are local: the
-    /// global eviction epoch does not move, and nothing else in the process
-    /// sees these volumes as idle. Returns (volumes, cold).
+    /// test can read through the reload path. Only this table sees the
+    /// simulated passes. Returns (volumes, cold).
     #[cfg(feature = "test-failpoints")]
     pub fn cold_volumes_for_test(&self, table: &str) -> (usize, usize) {
         let mgr = self

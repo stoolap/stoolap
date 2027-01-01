@@ -25,7 +25,7 @@ use super::super::row_ids::RowIds;
 use super::super::stats::VolumeAggregateStats;
 use super::{
     row_groups_of, row_order_of, timestamp_value, FrozenVolume, LazyColumns, UniqueIndexes,
-    VolumeBlooms, VolumeMeta, GLOBAL_EVICTION_EPOCH,
+    VolumeBlooms, VolumeMeta,
 };
 
 /// Builder that accumulates rows and produces a FrozenVolume.
@@ -1450,9 +1450,7 @@ impl VolumeBuilder {
             }),
             blooms: Arc::new(VolumeBlooms::resident(bloom_filters)),
             unique_indices: Arc::new(UniqueIndexes::new(crate::common::KeyMap::default())),
-            last_access_epoch: std::sync::atomic::AtomicU64::new(
-                GLOBAL_EVICTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
-            ),
+            last_access_epoch: std::sync::atomic::AtomicU64::new(u64::MAX),
         })
     }
 }

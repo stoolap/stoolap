@@ -580,9 +580,7 @@ fn file_volume(
         unique_indices: std::sync::Arc::new(super::writer::UniqueIndexes::new(
             crate::common::KeyMap::default(),
         )),
-        last_access_epoch: std::sync::atomic::AtomicU64::new(
-            super::writer::GLOBAL_EVICTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
-        ),
+        last_access_epoch: std::sync::atomic::AtomicU64::new(u64::MAX),
     }
 }
 

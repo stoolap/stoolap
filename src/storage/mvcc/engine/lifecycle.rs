@@ -87,7 +87,7 @@ impl MVCCEngine {
             closing: AtomicBool::new(false),
             backfill_deferred: Mutex::new(Vec::new()),
             #[cfg(not(target_arch = "wasm32"))]
-            eviction_epoch: AtomicU64::new(0),
+            eviction_epoch: Mutex::new(0),
         }
     }
 

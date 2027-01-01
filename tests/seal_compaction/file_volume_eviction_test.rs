@@ -49,7 +49,7 @@ fn evicted(
             Some(schema),
         )
         .unwrap();
-    for epoch in [0, 3, 6, 9, 12] {
+    for epoch in [0, 3, 6] {
         manager.evict_idle_volumes(epoch, false);
     }
     Arc::clone(&manager.segments_raw()[&1].volume)
@@ -183,7 +183,6 @@ fn a_volume_a_lookup_reaches_keeps_its_unique_index() {
 
 #[test]
 fn a_lookup_through_a_captured_view_keeps_the_shared_index() {
-    use std::sync::atomic::Ordering;
     let dir = tempfile::tempdir().unwrap();
     let (_, path, schema) = built(dir.path());
     let volume = Arc::new(read_volume_from_disk(&path).unwrap());
@@ -209,7 +208,11 @@ fn a_lookup_through_a_captured_view_keeps_the_shared_index() {
         )
         .unwrap();
     let snapshot = manager.statement_snapshot();
-    let epoch = volume.last_access_epoch.load(Ordering::Relaxed) + 3;
+    manager.evict_idle_volumes(0, false);
+    volume
+        .unique_lookup_all(&[1], &[&Value::Integer(20)], |_| true)
+        .unwrap();
+    let epoch = 3;
     manager.evict_idle_volumes(epoch, false);
     let replacement = Arc::clone(&manager.segments_raw()[&1].volume);
     assert!(
@@ -220,6 +223,7 @@ fn a_lookup_through_a_captured_view_keeps_the_shared_index() {
         &volume.unique_indices,
         &replacement.unique_indices
     ));
+    assert_eq!(unique_indexes(&replacement), 1);
     for epoch in epoch + 3..epoch + 9 {
         assert_eq!(
             manager
@@ -275,11 +279,10 @@ fn a_file_volume_lets_go_of_bloom_filters_no_probe_used() {
     );
 }
 
-#[test]
-fn a_file_volume_keeps_bloom_filters_a_probe_uses() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_, path, schema) = built(dir.path());
-    let manager = SegmentManager::new("t", Some(dir.path().to_path_buf()));
+/// A manager of one file-backed volume
+fn file_manager(dir: &std::path::Path) -> SegmentManager {
+    let (_, path, schema) = built(dir);
+    let manager = SegmentManager::new("t", Some(dir.to_path_buf()));
     manager
         .register_segment(
             1,
@@ -297,6 +300,13 @@ fn a_file_volume_keeps_bloom_filters_a_probe_uses() {
             Some(&schema),
         )
         .unwrap();
+    manager
+}
+
+#[test]
+fn a_file_volume_keeps_bloom_filters_a_probe_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = file_manager(dir.path());
     for epoch in [0, 3, 6, 9, 12] {
         let volume = Arc::clone(&manager.segments_raw()[&1].volume);
         assert!(volume.blooms.might_contain_hash(1, bloom_hash(20)).unwrap());
@@ -307,4 +317,26 @@ fn a_file_volume_keeps_bloom_filters_a_probe_uses() {
             "a filter in use was let go at epoch {epoch}"
         );
     }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_filter_probed_after_a_pass_picked_its_volume_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = file_manager(dir.path());
+    let volume = Arc::clone(&manager.segments_raw()[&1].volume);
+    assert!(volume.blooms.might_contain_hash(1, bloom_hash(20)).unwrap());
+    manager.evict_idle_volumes(1, false);
+    let (ran, hook_ran) = std::sync::mpsc::channel();
+    stoolap::test_failpoints::before_warm_publication(move || {
+        assert!(volume.blooms.might_contain_hash(1, bloom_hash(20)).unwrap());
+        ran.send(()).unwrap();
+    });
+    manager.evict_idle_volumes(4, false);
+    hook_ran.try_recv().expect("pass 4 warmed the volume");
+    let current = Arc::clone(&manager.segments_raw()[&1].volume);
+    assert!(
+        current.blooms.memory_size() > 0,
+        "pass 4 let go a filter probed since it picked the volume"
+    );
 }

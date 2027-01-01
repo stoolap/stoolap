@@ -776,9 +776,7 @@ impl VolumeFileWriter {
             meta: Arc::new(meta),
             blooms: Arc::new(blooms),
             unique_indices: Arc::new(super::writer::UniqueIndexes::new(unique_indices)),
-            last_access_epoch: std::sync::atomic::AtomicU64::new(
-                super::writer::GLOBAL_EVICTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
-            ),
+            last_access_epoch: std::sync::atomic::AtomicU64::new(u64::MAX),
         })
     }
 

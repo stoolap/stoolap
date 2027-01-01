@@ -264,6 +264,14 @@ impl VolumeBlooms {
             )
     }
 
+    /// Whether filters `idle_for` gave up are still unprobed
+    pub(crate) fn still_idle_for(&self, epoch: u64, cycles: u64) -> bool {
+        let last = self
+            .last_use_epoch
+            .load(std::sync::atomic::Ordering::Relaxed);
+        epoch.saturating_sub(last) >= cycles
+    }
+
     pub fn len(&self) -> usize {
         self.columns.len()
     }

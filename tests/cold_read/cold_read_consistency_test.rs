@@ -838,8 +838,7 @@ fn a_compaction_during_a_cold_read_does_not_lose_a_live_row() {
     }
 
     // A reopened volume is resident, and the read only reloads a metadata-only
-    // one, so the test drives the volumes down the tiers itself. The local
-    // epochs leave the global eviction epoch alone.
+    // one, so the test drives the volumes down the tiers itself.
     let db = Database::open(&dsn).unwrap();
     let (volumes, cold) = db.engine().cold_volumes_for_test("t");
     assert_eq!(volumes, 3, "the fixture sealed three volumes");

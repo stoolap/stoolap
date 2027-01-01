@@ -24,7 +24,7 @@ use super::unique::{unique_cell_hashes, unique_matches};
 use super::{
     sort_unique_entries, unique_cell_hash, unique_entry, unique_key_hash, ColSource, ColumnMapping,
     LazyColumns, ScanReads, UniqueCandidates, UniqueEntry, UniqueIndexes, VolumeBlooms, VolumeFile,
-    VolumeMeta, GLOBAL_EVICTION_EPOCH,
+    VolumeMeta,
 };
 
 /// A frozen volume ready for queries.
@@ -43,7 +43,8 @@ pub struct FrozenVolume {
     /// Key: sorted column indices for a UNIQUE constraint.
     /// Value: shared sorted entries, 8 bytes each (see `UniqueEntry`).
     pub unique_indices: Arc<UniqueIndexes>,
-    /// Access epoch counter. Bumped per scan for eviction tracking.
+    /// u64::MAX until the owning engine observes this volume, or after an
+    /// access; otherwise the engine's pass that began the idle count.
     pub last_access_epoch: std::sync::atomic::AtomicU64,
 }
 
@@ -754,10 +755,7 @@ impl FrozenVolume {
             meta: Arc::clone(&self.meta),
             blooms: Arc::clone(&self.blooms),
             unique_indices: Arc::clone(&self.unique_indices),
-            // Start at current epoch so warm gets MIN_IDLE_CYCLES before cold.
-            last_access_epoch: std::sync::atomic::AtomicU64::new(
-                GLOBAL_EVICTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
-            ),
+            last_access_epoch: std::sync::atomic::AtomicU64::new(u64::MAX),
         })
     }
 
@@ -770,11 +768,7 @@ impl FrozenVolume {
             meta: Arc::clone(&self.meta),
             blooms: Arc::clone(&self.blooms),
             unique_indices: Arc::clone(&self.unique_indices),
-            // Start at current epoch so cold gets MIN_IDLE_CYCLES before
-            // being considered for reload/re-eviction.
-            last_access_epoch: std::sync::atomic::AtomicU64::new(
-                GLOBAL_EVICTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
-            ),
+            last_access_epoch: std::sync::atomic::AtomicU64::new(u64::MAX),
         }
     }
 }

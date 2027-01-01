@@ -248,10 +248,14 @@ impl SegmentManager {
     /// Metadata is shared via Arc, zero allocation for hot→warm and warm→cold.
     /// A file-backed volume stops at warm unless `file_backed_to_cold`, which
     /// only tests set to reach the reload path.
+    ///
+    /// Passes over one manager do not overlap and their numbers rise: the
+    /// engine sees to it for its own calls, another caller has to.
     pub fn evict_idle_volumes(&self, current_epoch: u64, file_backed_to_cold: bool) {
         const MIN_IDLE_CYCLES: u64 = 3;
+        let idle_for_pass = |stamp| current_epoch.saturating_sub(stamp) >= MIN_IDLE_CYCLES;
 
-        // Publish current epoch so scanners can stamp volumes correctly.
+        // Publish the pass for volume statistics.
         self.current_eviction_epoch
             .store(current_epoch, std::sync::atomic::Ordering::Relaxed);
 
@@ -282,8 +286,7 @@ impl SegmentManager {
                             .store(current_epoch, std::sync::atomic::Ordering::Relaxed);
                         return None;
                     }
-                    let delta = current_epoch.saturating_sub(vol_epoch);
-                    if delta < MIN_IDLE_CYCLES {
+                    if !idle_for_pass(vol_epoch) {
                         return None;
                     }
                     let columns = &cs.volume.columns;
@@ -320,49 +323,77 @@ impl SegmentManager {
         // volume that ensure_columns' has_cold check just missed.
         let _reload_guard = self.reloading.lock();
 
+        // A newer pass may already have replaced a selected volume.
         let warming: Vec<_> = self.with_map(MapRoom::make(), |segments| {
             targets
                 .iter()
                 .filter_map(|&(id, hot, _, idle_blooms)| {
+                    if !hot {
+                        return None;
+                    }
                     let cs = segments.get(&id)?;
-                    hot.then(|| (id, Arc::clone(&cs.volume), cs.file.clone(), idle_blooms))
+                    let stamp = cs
+                        .volume
+                        .last_access_epoch
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    idle_for_pass(stamp)
+                        .then(|| (id, Arc::clone(&cs.volume), cs.file.clone(), idle_blooms))
                 })
                 .collect()
         });
-        let warmed: Vec<_> = warming
+        let mut warmed: Vec<_> = warming
             .into_iter()
             .filter_map(|(id, old, file, idle_blooms)| {
                 let mut warm = old.to_warm()?;
+                warm.last_access_epoch = std::sync::atomic::AtomicU64::new(current_epoch);
                 if idle_blooms {
                     warm.blooms = Arc::new(old.blooms.unloaded());
                 }
-                let warm = Arc::new(warm);
-                if let Some(file) = file {
-                    file.remember(&warm);
-                }
-                Some((id, old, warm))
+                Some((id, old, Arc::new(warm), file, idle_blooms))
             })
             .collect();
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::storage::failpoints::volume::volumes_warmed();
 
         // Apply transitions under write lock. Arc<VolumeMetadata> is shared
         // (zero-copy), only LazyColumns is replaced.
         let mut segments = self.segments.write();
         let mut new_map = (**segments).clone();
-        for (id, old, warm) in warmed {
-            if let Some(cs) = new_map.get_mut(&id)
-                && Arc::ptr_eq(&old, &cs.volume)
-            {
-                cs.volume = warm;
-            }
-        }
+        // A volume or filter used since it was picked stays as it is
+        warmed.retain(|(id, old, warm, _, idle_blooms)| {
+            let stamp = old
+                .last_access_epoch
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let Some(cs) = new_map.get_mut(id).filter(|cs| {
+                Arc::ptr_eq(old, &cs.volume)
+                    && idle_for_pass(stamp)
+                    && (!idle_blooms || old.blooms.still_idle_for(current_epoch, MIN_IDLE_CYCLES))
+            }) else {
+                return false;
+            };
+            cs.volume = Arc::clone(warm);
+            true
+        });
         for &(seg_id, _, is_warm, idle_blooms) in &targets {
             if is_warm {
                 // Warm → Cold: drop compressed blocks, keep metadata in map.
                 // Zone maps, stats, row_ids stay available for fast paths.
                 // Only column access triggers disk reload via ensure_loaded.
-                if let Some(cs) = new_map.get_mut(&seg_id) {
+                if let Some(cs) = new_map.get_mut(&seg_id)
+                    && idle_for_pass(
+                        cs.volume
+                            .last_access_epoch
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                {
                     let mut cold = cs.volume.to_cold();
-                    if idle_blooms {
+                    cold.last_access_epoch = std::sync::atomic::AtomicU64::new(current_epoch);
+                    if idle_blooms
+                        && cs
+                            .volume
+                            .blooms
+                            .still_idle_for(current_epoch, MIN_IDLE_CYCLES)
+                    {
                         cold.blooms = Arc::new(cs.volume.blooms.unloaded());
                     }
                     cs.volume = Arc::new(cold);
@@ -372,6 +403,12 @@ impl SegmentManager {
             }
         }
         *segments = Arc::new(new_map);
+        drop(segments);
+        for (_, _, warm, file, _) in &warmed {
+            if let Some(file) = file {
+                file.remember(warm);
+            }
+        }
     }
 
     /// Reload cold volumes (metadata-only, in segments map) from disk.

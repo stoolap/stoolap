@@ -50,6 +50,8 @@ Stoolap currently supports the following PRAGMA commands:
 | `volume_stats` | Show per-volume storage statistics | - |
 | `verify` | Read every volume file and check it against its checksums | - |
 
+In `PRAGMA VOLUME_STATS`, `idle_cycles` counts eviction passes of this database, not of other databases in the same process. A newly loaded or accessed volume starts counting when this database first observes it on an eviction pass.
+
 ### Statements
 
 | PRAGMA | Description | Default |

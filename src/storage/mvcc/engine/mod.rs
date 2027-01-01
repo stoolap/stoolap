@@ -294,10 +294,10 @@ pub struct MVCCEngine {
     /// The volumes passes examined and did not build, by table and segment,
     /// the longest waiting first: a pass takes every other volume before them
     backfill_deferred: Mutex<Vec<(String, u64)>>,
-    /// Global epoch counter for volume eviction. Incremented each checkpoint
-    /// cycle. Volumes whose last_access_epoch < eviction_epoch are idle.
+    /// This engine's eviction pass number, advanced after checkpoints and
+    /// locked while a pass runs.
     #[cfg(not(target_arch = "wasm32"))]
-    eviction_epoch: AtomicU64,
+    eviction_epoch: Mutex<u64>,
 }
 
 impl MVCCEngine {

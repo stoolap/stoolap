@@ -682,7 +682,6 @@ impl VolumeScanner {
             project_cols
         };
         let is_full_projection = Self::compute_is_full_projection(&project, volume.columns.len());
-        // Stamp with current global eviction epoch so the volume ages correctly.
         volume.mark_accessed();
         let mut s = Self {
             end_idx,

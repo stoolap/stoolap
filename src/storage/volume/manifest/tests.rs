@@ -791,8 +791,6 @@ fn test_segment_manager_clear() {
     assert!(mgr.tombstone_set().is_empty());
 }
 
-static EVICTION_EPOCH_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
 /// A hot volume of `ids` with a compressed store attached
 fn volume_of(ids: &[i64]) -> Arc<FrozenVolume> {
     use crate::core::{DataType, Row, SchemaBuilder, Value};
@@ -1827,24 +1825,9 @@ fn test_eviction_lifecycle() {
         assert_eq!(row[0], Value::Integer(1));
     }
 
-    // GLOBAL_EVICTION_EPOCH is process-global: epoch-driving tests
-    // must serialize and use base-relative epochs or they corrupt
-    // each other's idle-cycle accounting under parallel test runs.
-    let _epoch_guard = EVICTION_EPOCH_LOCK.lock();
-    let base =
-        super::super::writer::GLOBAL_EVICTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
-
-    // Helper: mirror engine's evict_idle_volumes behavior.
-    // Engine does: fetch_add → GLOBAL.fetch_max → mgr.evict_idle_volumes.
-    let run_eviction = |mgr: &SegmentManager, epoch: u64| {
-        super::super::writer::GLOBAL_EVICTION_EPOCH
-            .fetch_max(base + epoch, std::sync::atomic::Ordering::Relaxed);
-        mgr.evict_idle_volumes(base + epoch, false);
-    };
-
     // ── Eviction cycle 0..2: not enough idle cycles, no eviction ──
     for epoch in 0..3u64 {
-        run_eviction(&mgr, epoch);
+        mgr.evict_idle_volumes(epoch, false);
         let segs = mgr.segments_raw();
         let cs = segs.get(&1).unwrap();
         assert!(
@@ -1855,7 +1838,7 @@ fn test_eviction_lifecycle() {
     }
 
     // ── Eviction cycle 3: idle for 3 cycles → hot → warm ──
-    run_eviction(&mgr, 3);
+    mgr.evict_idle_volumes(3, false);
     {
         let segs = mgr.segments_raw();
         let cs = segs.get(&1).unwrap();
@@ -1887,7 +1870,7 @@ fn test_eviction_lifecycle() {
 
     // Eviction cycles 4..6: volume was accessed, should stay warm/hot.
     for epoch in 4..7u64 {
-        run_eviction(&mgr, epoch);
+        mgr.evict_idle_volumes(epoch, false);
         let segs = mgr.segments_raw();
         let cs = segs.get(&1).unwrap();
         assert!(
@@ -1908,7 +1891,7 @@ fn test_eviction_lifecycle() {
         let cs = segs.get(&1).unwrap();
         assert!(cs.volume.is_warm(), "epoch 6: delta=2, still warm");
     }
-    run_eviction(&mgr, 7);
+    mgr.evict_idle_volumes(7, false);
     {
         let segs = mgr.segments_raw();
         let cs = segs.get(&1).unwrap();
@@ -2087,16 +2070,8 @@ fn test_cold_reload_failure_fails_closed() {
     )
     .unwrap();
 
-    let _epoch_guard = EVICTION_EPOCH_LOCK.lock();
-    let base =
-        super::super::writer::GLOBAL_EVICTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
-    let run_eviction = |mgr: &SegmentManager, epoch: u64| {
-        super::super::writer::GLOBAL_EVICTION_EPOCH
-            .fetch_max(base + epoch, std::sync::atomic::Ordering::Relaxed);
-        mgr.evict_idle_volumes(base + epoch, false);
-    };
     for epoch in 0..=10u64 {
-        run_eviction(&mgr, epoch);
+        mgr.evict_idle_volumes(epoch, false);
     }
     assert!(
         mgr.segments_raw().get(&1).unwrap().volume.is_cold(),
@@ -2243,13 +2218,8 @@ fn test_unique_lookup_uses_statement_snapshot_not_live_state() {
 
     let snap = mgr.statement_snapshot();
 
-    let _epoch_guard = EVICTION_EPOCH_LOCK.lock();
-    let base =
-        super::super::writer::GLOBAL_EVICTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
     for e in 0..=10u64 {
-        super::super::writer::GLOBAL_EVICTION_EPOCH
-            .fetch_max(base + e, std::sync::atomic::Ordering::Relaxed);
-        mgr.evict_idle_volumes(base + e, false);
+        mgr.evict_idle_volumes(e, false);
     }
     assert!(
         mgr.segments_raw().get(&1).unwrap().volume.is_cold(),
