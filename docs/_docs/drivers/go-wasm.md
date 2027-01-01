@@ -251,6 +251,11 @@ db, _ := engine.Open(ctx, "file:///data/mydb")
 
 The directory is mounted at `/data` inside the WASM sandbox. Use `file:///data/...` paths in the DSN.
 
+New volume files use the same Bloom filter bit positions in native and WASI
+builds. WASI also reads volumes sealed by older WASI builds. Before moving such
+volumes to a 64-bit native build, export their rows with WASI and import them into
+a new database. The native build does not use the older 32-bit Bloom filter rule.
+
 ### Manual Maintenance
 
 WASM does not support background threads, so the automatic checkpoint cycle and cleanup do not run. You must call these commands periodically:

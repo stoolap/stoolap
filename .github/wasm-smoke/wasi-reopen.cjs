@@ -16,8 +16,11 @@
 // gives the database a secondary index, so closing it builds a side file),
 // closes it and opens it again. Then scans sealed rows beside hidden ids far
 // from theirs. A Rust panic surfaces as a wasm trap, which fails the run.
-// Usage: node wasi-reopen.cjs <stoolap.wasm>
+// Also reads a database sealed by the native CLI.
+// Usage: node wasi-reopen.cjs <stoolap.wasm> <native stoolap>
 
+const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -69,8 +72,8 @@ function sideFiles(dir) {
 
 const out = api.__wbindgen_malloc(8, 8);
 
-function open() {
-  if (call("open", () => api.stoolap_open(cstr("file:///data/db"), out)) !== 0) {
+function open(name = "db") {
+  if (call("open", () => api.stoolap_open(cstr(`file:///data/${name}`), out)) !== 0) {
     console.error(`      ${readCstr(api.stoolap_errmsg(0))}`);
     process.exit(1);
   }
@@ -115,7 +118,6 @@ exec(db, "DELETE FROM s WHERE id = 4294968796");
 exec(db, "INSERT INTO s VALUES (4294968797, 1), (-4294965794, 1)");
 const copied = exec(db, "INSERT INTO copied SELECT id, v FROM s WHERE v < 10000");
 close(db);
-fs.rmSync(hostDir, { recursive: true, force: true });
 
 if (affected !== 1n) {
   console.error(`the reopened database updated ${affected} rows, 1 expected`);
@@ -124,4 +126,31 @@ if (affected !== 1n) {
 if (copied !== 10002n) {
   console.error(`the scan of sealed and new rows gave ${copied} rows, 10002 expected`);
   process.exit(1);
+}
+
+try {
+  const nativeDir = path.join(hostDir, "native");
+  execFileSync(process.argv[3], [
+    "--agent", "-d", `file://${nativeDir}`, "-e",
+    `CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER);
+     CREATE INDEX t_k ON t(k);
+     INSERT INTO t VALUES (1, 0, 0);
+     INSERT INTO t SELECT value + 1, 1, 1 FROM generate_series(1, 9);
+     PRAGMA CHECKPOINT;`,
+  ]);
+  assert(sideFiles(nativeDir).length > 0, "the native CLI did not seal the indexed table");
+
+  db = open("native");
+  for (const col of ["k", "v"]) {
+    const sql = `SELECT id FROM t WHERE ${col} = 0`;
+    assert.equal(call(sql, () => api.stoolap_query(db, cstr(sql), out)), 0);
+    const rows = new DataView(api.memory.buffer).getUint32(out, true);
+    assert.equal(api.stoolap_rows_next(rows), 100, `${sql}: expected id 1`);
+    assert.equal(api.stoolap_rows_column_int64(rows, 0), 1n);
+    assert.equal(api.stoolap_rows_next(rows), 101, `${sql}: expected only one row`);
+    api.stoolap_rows_close(rows);
+  }
+  close(db);
+} finally {
+  fs.rmSync(hostDir, { recursive: true, force: true });
 }
