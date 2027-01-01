@@ -138,6 +138,13 @@ impl ColumnAggregateStats {
         }
     }
 
+    /// Whether the values have no bound here. The V4 reader leaves a column so
+    /// whose statistics may not be those of its cells: its sum is none either
+    #[cold]
+    pub(crate) fn unbounded(&self) -> bool {
+        self.min.is_null() && self.non_null_count > 0
+    }
+
     /// Get the average value.
     #[cfg(test)]
     pub fn avg(&self) -> Option<f64> {

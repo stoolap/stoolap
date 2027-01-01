@@ -774,7 +774,6 @@ impl VolumeBuilder {
             group_rows,
             file_identity: std::sync::OnceLock::new(),
             legacy_timestamps: Vec::new(),
-            bounds_of_cells: true,
         };
         Ok((meta, bloom_filters, std::mem::take(&mut self.dict_tables)))
     }
@@ -1446,7 +1445,6 @@ impl VolumeBuilder {
                 group_rows: super::column::ROW_GROUP_SIZE,
                 file_identity: std::sync::OnceLock::new(),
                 legacy_timestamps: Vec::new(),
-                bounds_of_cells: true,
             }),
             blooms: Arc::new(VolumeBlooms::resident(bloom_filters)),
             unique_indices: Arc::new(UniqueIndexes::new(crate::common::KeyMap::default())),

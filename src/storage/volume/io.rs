@@ -574,7 +574,6 @@ fn file_volume(
             group_rows: group_size,
             file_identity: std::sync::OnceLock::new(),
             legacy_timestamps: meta.legacy_timestamps,
-            bounds_of_cells: meta.bounds_of_cells,
         }),
         blooms: Arc::new(blooms),
         unique_indices: std::sync::Arc::new(super::writer::UniqueIndexes::new(
@@ -1438,6 +1437,83 @@ mod tests {
             assert_eq!(old.get_row(row).unwrap(), want, "row {row}");
             assert_eq!(new.get_row(row).unwrap(), want, "row {row}");
         }
+    }
+
+    #[test]
+    fn a_v4_volume_takes_its_bounds_from_its_row_groups_or_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, rows) in [(1, 1_000), (2, 70_000)] {
+            let cells = mixed_volume(rows);
+            let cell_zones = cells.meta.zone_maps.clone();
+            let mut meta = (*cells.meta).clone();
+            for zone in &mut meta.zone_maps {
+                (zone.min, zone.max) = (Value::text("before"), Value::text("before"));
+            }
+            let sealed = FrozenVolume {
+                meta: Arc::new(meta),
+                ..cells
+            };
+            let path = write_volume_to_disk_v4(dir.path(), "t", id, &sealed).unwrap();
+            let read = read_volume_from_disk(&path).unwrap();
+            let columns = read.meta.zone_maps.iter().zip(&cell_zones);
+            for (col, (zone, cells)) in columns.enumerate() {
+                assert_eq!(zone.null_count, cells.null_count, "{rows}: column {col}");
+                let bounds = (&zone.min, &zone.max);
+                if col == 1 {
+                    // No label is empty, so none was of another type
+                    let kept = Value::text("before");
+                    assert_eq!(bounds, (&kept, &kept), "{rows}: column {col}");
+                } else if rows > ROW_GROUP_SIZE {
+                    assert_eq!(bounds, (&cells.min, &cells.max), "{rows}: column {col}");
+                } else {
+                    assert!(zone.unbounded(), "{rows}: column {col}: {bounds:?}");
+                }
+                let given = read.meta.stats_min(col).is_some();
+                assert_eq!(given, col == 1, "{rows}: column {col}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_v4_volume_keeps_the_bounds_of_a_column_without_a_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = SchemaBuilder::new("test")
+            .column("id", DataType::Integer, false, true)
+            .column("x", DataType::Float, true, false)
+            .build();
+        for (volume, zero_at) in [(1, None), (2, Some(40))] {
+            let mut builder = VolumeBuilder::with_capacity(&schema, 100);
+            for id in 1..=100 {
+                let x = match id {
+                    50 => f64::NAN,
+                    _ if zero_at == Some(id) => 0.0,
+                    _ => id as f64,
+                };
+                let row = vec![Value::Integer(id), Value::Float(x)];
+                builder.add_row(id, &Row::from_values(row));
+            }
+            let sealed = builder.finish().unwrap();
+            let path = write_volume_to_disk_v4(dir.path(), "t", volume, &sealed).unwrap();
+            let read = read_volume_from_disk(&path).unwrap();
+            let zones = &read.meta.zone_maps;
+            let id = (&zones[0].min, &zones[0].max);
+            assert_eq!(id, (&Value::Integer(1), &Value::Integer(100)));
+            assert_eq!(zones[1].unbounded(), zero_at.is_some(), "{zero_at:?}");
+            assert_eq!(read.meta.nan_count(1), Some(1), "{zero_at:?}");
+        }
+    }
+
+    #[test]
+    fn a_v4_column_without_a_filter_or_of_times_may_hold_replaced_cells() {
+        use super::super::column::ColumnBloomFilter;
+        use super::super::format::{replaced_cells, COL_INT64, COL_TIMESTAMP};
+        let empty = ColumnBloomFilter::new(8);
+        let tags = [COL_INT64, COL_TIMESTAMP, COL_INT64];
+        assert_eq!(replaced_cells(&tags, &[empty.clone(), empty]), [1, 2]);
+        assert_eq!(
+            replaced_cells(&tags[..1], &[ColumnBloomFilter::accept_all()]),
+            [0]
+        );
     }
 
     #[test]

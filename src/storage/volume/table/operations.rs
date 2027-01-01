@@ -1499,6 +1499,8 @@ impl Table for SegmentedTable {
                             }
                         }
                     }
+                } else if vol.meta.zone_maps[pi].unbounded() {
+                    return None;
                 }
             }
             // Both bounds name the column as this handle's schema does, or the
@@ -1560,6 +1562,8 @@ impl Table for SegmentedTable {
                             }
                         }
                     }
+                } else if vol.meta.zone_maps[pi].unbounded() {
+                    return None;
                 }
             }
             // Both bounds name the column as this handle's schema does, or the

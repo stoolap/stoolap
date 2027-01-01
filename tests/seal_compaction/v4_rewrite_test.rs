@@ -69,6 +69,74 @@ fn rows(db: &Database) -> Vec<(i64, i64, String)> {
         .collect()
 }
 
+/// Writes the volumes of the closed database at `dir` in the format before V5
+fn write_as_v4(dir: &Path) {
+    let volumes = dir.join("volumes");
+    let t_dir = t_dir(dir);
+    for path in volume_files(dir) {
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        let id = u64::from_str_radix(name.trim_start_matches("vol_"), 16).unwrap();
+        let volume = read_volume_from_disk(&path).unwrap();
+        write_volume_to_disk_v4(&volumes, &t_dir, id, &volume).unwrap();
+    }
+    // A manifest of that time recorded no V5 file identities
+    let manifest_path = volumes.join(&t_dir).join("manifest.bin");
+    let stored = TableManifest::deserialize(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let mut manifest = stored.manifest;
+    manifest.identities.clear();
+    let tombstones = stored.tombstones.into_iter().collect();
+    manifest.write_to_disk(&manifest_path, &tombstones).unwrap();
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_v4_volume_is_pruned_by_a_column_without_a_zero_and_read_by_one_with_it() {
+    use stoolap::test_failpoints::columns_decoded_whole;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v4_zero");
+    let apart = format!(
+        "file://{}?checkpoint_interval=3600&compact_threshold=100&checkpoint_on_close=off",
+        dir.display()
+    );
+    let db = Database::open(&apart).unwrap();
+    let create = "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, z INTEGER)";
+    db.execute(create, ()).unwrap();
+    // v falls inside a volume, so its range is found by no binary search
+    for first in [1, 1001, 2001] {
+        let insert = format!(
+            "INSERT INTO t SELECT g.value, {first} * 2 + 999 - g.value, \
+             CASE WHEN g.value = {first} + 4 THEN 0 ELSE {first} * 2 + 999 - g.value END \
+             FROM generate_series({first}, {first} + 999) g"
+        );
+        db.execute(&insert, ()).unwrap();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    db.close().unwrap();
+    drop(db);
+    write_as_v4(&dir);
+    assert_eq!(magics(&dir), (3, 0));
+
+    // The statement, its answer, and the columns read over the three volumes:
+    // one and its id where v bounds them, each one's where z does not
+    let cases = [
+        ("SELECT SUM(id) FROM t WHERE id > 5000", None, 0),
+        ("SELECT SUM(id) FROM t WHERE v <= 3", Some(2997), 2),
+        ("SELECT SUM(id) FROM t WHERE z <= 3", Some(6012), 6),
+        ("SELECT MIN(v) FROM t", Some(1), 0),
+        ("SELECT MIN(z) FROM t", Some(0), 3),
+        ("SELECT SUM(v) FROM t", Some(4_501_500), 0),
+        ("SELECT SUM(z) FROM t", Some(4_495_512), 3),
+    ];
+    for (sql, expected, columns) in cases {
+        let db = Database::open(&apart).unwrap();
+        let before = columns_decoded_whole();
+        let given: Option<i64> = db.query_one(sql, ()).unwrap();
+        let read = columns_decoded_whole() - before;
+        db.close().unwrap();
+        assert_eq!((given, read), (expected, columns), "{sql}");
+    }
+}
+
 #[test]
 fn compaction_rewrites_one_v4_volume_per_cycle_as_v5() {
     let tmp = tempfile::tempdir().unwrap();
@@ -95,22 +163,7 @@ fn compaction_rewrites_one_v4_volume_per_cycle_as_v5() {
     db.close().unwrap();
     drop(db);
 
-    // The same volumes in the format written before V5
-    let volumes = dir.join("volumes");
-    let t_dir = t_dir(&dir);
-    for path in volume_files(&dir) {
-        let name = path.file_stem().unwrap().to_str().unwrap();
-        let id = u64::from_str_radix(name.trim_start_matches("vol_"), 16).unwrap();
-        let volume = read_volume_from_disk(&path).unwrap();
-        write_volume_to_disk_v4(&volumes, &t_dir, id, &volume).unwrap();
-    }
-    // A manifest of that time recorded no V5 file identities
-    let manifest_path = volumes.join(&t_dir).join("manifest.bin");
-    let stored = TableManifest::deserialize(&std::fs::read(&manifest_path).unwrap()).unwrap();
-    let mut manifest = stored.manifest;
-    manifest.identities.clear();
-    let tombstones = stored.tombstones.into_iter().collect();
-    manifest.write_to_disk(&manifest_path, &tombstones).unwrap();
+    write_as_v4(&dir);
     assert_eq!(magics(&dir), (VOLUMES as usize, 0));
 
     let db = Database::open(&dsn(&dir)).unwrap();

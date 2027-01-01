@@ -45,7 +45,7 @@ use std::sync::Arc;
 use crate::common::SmartString;
 use crate::core::{DataType, Value};
 
-use super::column::{ColumnData, ZoneMap};
+use super::column::{ColumnBloomFilter, ColumnData, ZoneMap};
 use super::stats::{ColumnAggregateStats, VolumeAggregateStats};
 use super::writer::FrozenVolume;
 
@@ -1193,8 +1193,6 @@ pub(crate) struct VolumeMetadata {
     pub row_id_column: Option<usize>,
     /// `VolumeMeta::legacy_timestamps`
     pub legacy_timestamps: Vec<usize>,
-    /// `VolumeMeta::bounds_of_cells`
-    pub bounds_of_cells: bool,
 }
 
 /// The columns among `nanos`, those whose cells are nanoseconds since the
@@ -1619,6 +1617,19 @@ pub(crate) fn deserialize_volume_metadata(data: &[u8]) -> io::Result<VolumeMetad
         ));
     }
 
+    for col in replaced_cells(&col_type_tags, &bloom_filters) {
+        bounds_from_groups(col, &mut zone_maps[col], &row_groups);
+        // Its statistics, sum included, are then not given
+        if let Some(stats) = stat_columns.get_mut(col) {
+            stats.min = Value::Null(DataType::Null);
+            stats.max = Value::Null(DataType::Null);
+            // They left NaN out, which is a cell of a FLOAT column only
+            if col_type_tags[col] != COL_FLOAT64 {
+                let zone = &zone_maps[col];
+                stats.non_null_count = u64::from(zone.row_count.saturating_sub(zone.null_count));
+            }
+        }
+    }
     let column_name_map = name_map(&column_names);
     // A V4 cell is nanoseconds, and its bounds do not say where: v0.4.2 wrote some wrong
     let legacy_timestamps = (0..col_type_tags.len())
@@ -1646,8 +1657,40 @@ pub(crate) fn deserialize_volume_metadata(data: &[u8]) -> io::Result<VolumeMetad
         column_name_map,
         row_id_column: None,
         legacy_timestamps,
-        bounds_of_cells: false,
     })
+}
+
+/// Columns of a V4 file whose bounds and statistics may not be those of the
+/// cells: v0.4.2 and earlier stored a value of another type than its column's
+/// as zero and counted it as it came. The bloom filters are of the cells, so
+/// one without the zero clears its column. A time past the nanoseconds wrapped
+/// to another cell than zero, so a time column is always listed
+pub(super) fn replaced_cells(type_tags: &[u8], blooms: &[ColumnBloomFilter]) -> Vec<usize> {
+    let may_hold_zero = |&col: &usize| {
+        let zero = match type_tags[col] {
+            COL_INT64 => Value::Integer(0),
+            COL_FLOAT64 => Value::Float(0.0),
+            COL_DICTIONARY => Value::text(""),
+            _ => return true,
+        };
+        let hash = ColumnBloomFilter::hash_value_static(&zero);
+        blooms
+            .get(col)
+            .is_none_or(|bloom| bloom.might_contain_hash(hash))
+    };
+    (0..type_tags.len()).filter(may_hold_zero).collect()
+}
+
+/// Sets the bounds of V4 column `col` to those of the row groups, which v0.4.2
+/// and earlier took from the cells, or to NULL without groups
+fn bounds_from_groups(col: usize, zone: &mut ZoneMap, row_groups: &[super::column::RowGroupMeta]) {
+    let groups = || row_groups.iter().map(|group| &group.zone_maps[col]);
+    let bounded = |bound: &&Value| !bound.is_null();
+    let least = (groups().map(|g| &g.min).filter(bounded)).min_by(|a, b| a.cmp(b));
+    let greatest = (groups().map(|g| &g.max).filter(bounded)).max_by(|a, b| a.cmp(b));
+    let null = || Value::Null(DataType::Null);
+    zone.min = least.cloned().unwrap_or_else(null);
+    zone.max = greatest.cloned().unwrap_or_else(null);
 }
 
 /// Original and lowercase column names to positions
@@ -2169,7 +2212,6 @@ pub(crate) fn v5_metadata_from_sections(
             column_name_map,
             row_id_column,
             legacy_timestamps,
-            bounds_of_cells: true,
         },
         bounds,
     })

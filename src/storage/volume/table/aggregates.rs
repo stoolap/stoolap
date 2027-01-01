@@ -1253,12 +1253,9 @@ pub(super) fn runs_from_stats(
                 count: rows - nulls,
             });
         }
-        // The loop keeps a NaN's own bits, and a V4 file's statistics or the
-        // bounds of a time column in the older form are not trusted
-        if !meta.bounds_of_cells
-            || meta.nan_count(col) != Some(0)
-            || meta.legacy_timestamps.contains(&col)
-        {
+        // The loop keeps a NaN's own bits, and the bounds of a time column in
+        // the older form are not trusted
+        if meta.nan_count(col) != Some(0) || meta.legacy_timestamps.contains(&col) {
             return None;
         }
         match op {

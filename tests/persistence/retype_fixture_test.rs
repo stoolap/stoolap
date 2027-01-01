@@ -126,18 +126,20 @@ fn a_volume_sealed_after_a_type_change_answers_from_its_cells() {
     // The statement, its answer, and the proofs it takes from the volume of
     // the older format and from the one a compaction writes in its place
     let none: &[&str] = &[];
+    let proved: &[&str] = &["volume.condition_proved"];
     let statistics: &[&str] = &["volume.statistics"];
     let both: &[&str] = &["volume.condition_proved", "volume.statistics"];
     let cases = [
         ("COUNT(*) FROM t WHERE x >= 6.5", "Integer(2)", [none, none]),
         ("COUNT(*) FROM f WHERE x >= 6", "Integer(2)", [none, none]),
         ("COUNT(*) FROM t WHERE x >= 0", "Integer(3)", [none, both]),
-        ("MIN(x) FROM t WHERE id >= 1", "Float(0.0)", [none, both]),
-        ("MIN(x) FROM f WHERE id >= 1", "Integer(0)", [none, both]),
+        // No id is zero, so the older volume keeps its bounds
+        ("MIN(x) FROM t WHERE id >= 1", "Float(0.0)", [proved, both]),
+        ("MIN(x) FROM f WHERE id >= 1", "Integer(0)", [proved, both]),
         (
             "SUM(x), MAX(x) FROM f WHERE id >= 1",
             "Integer(14),Integer(8)",
-            [none, both],
+            [proved, both],
         ),
         // The older volume lacks the added column, whose default is compared
         // once for it: that leaves no condition and proves none
@@ -148,6 +150,16 @@ fn a_volume_sealed_after_a_type_change_answers_from_its_cells() {
             "Integer(3),Integer(3)",
             [statistics, both],
         ),
+        ("MIN(x), MAX(x) FROM t", "Float(0.0),Float(8.5)", [none; 2]),
+        ("MIN(x), MAX(x) FROM f", "Integer(0),Integer(8)", [none; 2]),
+        ("SUM(x), AVG(x) FROM t", "Float(15.0),Float(5.0)", [none; 2]),
+        ("SUM(x) FROM f", "Integer(14)", [none; 2]),
+        ("COUNT(*) FROM t WHERE x < 1", "Integer(1)", [none; 2]),
+        ("COUNT(*) FROM f WHERE x <= 0", "Integer(1)", [none; 2]),
+        ("id FROM t WHERE x < 1", "Integer(1)", [none; 2]),
+        ("id FROM f WHERE x = 0", "Integer(1)", [none; 2]),
+        ("id FROM t ORDER BY x LIMIT 1", "Integer(1)", [none; 2]),
+        ("id FROM f ORDER BY x LIMIT 1", "Integer(1)", [none; 2]),
     ];
     let mut wrong = Vec::new();
     for (at, format) in ["STV4", "STV5"].into_iter().enumerate() {
@@ -164,6 +176,67 @@ fn a_volume_sealed_after_a_type_change_answers_from_its_cells() {
         db.execute("PRAGMA CHECKPOINT", ()).unwrap();
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// v0.4.2 sealed the NaN of `t`, whose x became an INTEGER, as 0 and left it
+/// out of the statistics' count; that of `f`, still a FLOAT, is a NaN
+#[test]
+fn a_nan_sealed_after_a_type_change_answers_from_its_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    copy_tree(&fixture("nan_before_seal"), dir.path());
+    let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    let mut wrong = Vec::new();
+    for index in [false, true] {
+        for (table, cell, float) in [("t", "Integer(0)", "0.0"), ("f", "Float(NaN)", "NaN")] {
+            if index {
+                let create = format!("CREATE INDEX {table}_x ON {table} (x)");
+                db.execute(&create, ()).unwrap();
+            }
+            let mean = format!("Float({float})");
+            for (value, expected) in [
+                ("x", cell),
+                ("MIN(x)", cell),
+                ("MAX(x)", cell),
+                ("SUM(x)", cell),
+                ("AVG(x)", &mean),
+                ("COUNT(x)", "Integer(1)"),
+            ] {
+                for filter in ["", " WHERE id >= 1"] {
+                    let sql = format!("SELECT {value} FROM {table}{filter}");
+                    let given = rows(&db, &sql);
+                    if given != [expected] {
+                        wrong.push(format!("index {index}: {sql}: {given:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(volume_formats(dir.path()), ["STV4"; 2]);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_index_on_a_column_sealed_after_a_type_change_answers_from_its_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    copy_tree(&fixture("retyped_before_seal"), dir.path());
+    let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for (table, least, greatest, added) in [
+        ("t", "Float(0.0)", "Float(8.5)", "(4, 0.0)"),
+        ("f", "Integer(0)", "Integer(8)", "(4, 0)"),
+    ] {
+        let index = format!("CREATE UNIQUE INDEX {table}_x ON {table} (x)");
+        db.execute(&index, ()).unwrap();
+        assert_eq!(rows(&db, &format!("SELECT MIN(x) FROM {table}")), [least]);
+        let most = rows(&db, &format!("SELECT MAX(x) FROM {table}"));
+        assert_eq!(most, [greatest]);
+        let insert = format!("INSERT INTO {table} VALUES {added}");
+        assert_eq!(refused_by(&db, &insert), Some(1), "{insert}");
+        let change = format!("UPDATE {table} SET x = 1 WHERE x < 1");
+        assert_eq!(db.execute(&change, ()).unwrap(), 1, "{change}");
+    }
+    assert_eq!(volume_formats(dir.path()), ["STV4"; 2]);
 }
 
 #[test]
