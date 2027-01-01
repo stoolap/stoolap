@@ -24,7 +24,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use super::synced_copy::synced_copy;
-use super::wal_torn_tail_test::{records, whole_records};
+use super::wal_torn_tail_test::{records, wal_file, whole_records};
 use stoolap::common::time_compat::Instant;
 use stoolap::core::Error;
 use stoolap::storage::config::PersistenceConfig;
@@ -403,7 +403,7 @@ fn transaction_marker_end(log: &Path, txn: i64, flag: WalFlags) -> Option<(u64, 
 }
 
 #[test]
-fn close_does_not_acknowledge_normal_markers_buffered_after_the_final_drain() {
+fn close_drains_an_admitted_normal_marker_and_refuses_a_late_one() {
     let _guard = fp::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let wal = &wal(dir.path(), SyncMode::Normal);
@@ -412,35 +412,36 @@ fn close_does_not_acknowledge_normal_markers_buffered_after_the_final_drain() {
     insert(wal, 20);
     let (a, b) = std::thread::scope(|scope| {
         let (send, recv) = mpsc::channel();
+        let a = scope.spawn(move || {
+            send.send(round_gate(fp::after_record_buffered)).unwrap();
+            wal.write_commit_marker(10)
+        });
+        let (buffered, finish_a) = recv.recv_timeout(ROUND_TIMEOUT).unwrap();
+        buffered.recv_timeout(ROUND_TIMEOUT).unwrap();
+
+        let (send, recv) = mpsc::channel();
         let close = scope.spawn(move || {
             send.send(round_gate(fp::before_retired_wait)).unwrap();
             wal.close().unwrap();
         });
         let (drained, finish_close) = recv.recv_timeout(ROUND_TIMEOUT).unwrap();
         drained.recv_timeout(ROUND_TIMEOUT).unwrap();
-        let spawn = |id| {
-            let (send, recv) = mpsc::channel();
-            let worker = scope.spawn(move || {
-                send.send(round_gate(fp::after_record_buffered)).unwrap();
-                wal.write_commit_marker(id)
-            });
-            let (buffered, release) = recv.recv_timeout(ROUND_TIMEOUT).unwrap();
-            buffered.recv_timeout(ROUND_TIMEOUT).unwrap();
-            (worker, release)
-        };
-        let (a, finish_a) = spawn(10);
-        let (b, finish_b) = spawn(20);
+        let b = scope
+            .spawn(|| {
+                fp::after_record_buffered(|| panic!("a late marker entered the buffer"));
+                wal.write_commit_marker(20)
+            })
+            .join()
+            .unwrap();
         finish_close.send(()).unwrap();
         close.join().unwrap();
         finish_a.send(()).unwrap();
-        let a = a.join().unwrap();
-        finish_b.send(()).unwrap();
-        (a, b.join().unwrap())
+        (a.join().unwrap(), b)
     });
     let rows = replayed(dir.path());
-    assert_eq!(rows, [1]);
+    assert_eq!(rows, [1, 10]);
     assert!(
-        matches!(a, Err(Error::WalFileClosed)) && matches!(b, Err(Error::WalFileClosed)),
+        a.is_ok() && matches!(b, Err(Error::WalNotRunning)),
         "A={a:?}, B={b:?}, replay={rows:?}"
     );
 }
@@ -968,6 +969,69 @@ fn reopen(dsn: &str, db: Database) -> Database {
     let _ = db.close();
     drop(db);
     Database::open(dsn).unwrap()
+}
+
+#[test]
+fn close_does_not_acknowledge_a_late_none_commit() {
+    let _guard = fp::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = dsn(
+        &dir,
+        "&sync_mode=none&checkpoint_on_close=off&wal_flush_trigger=65536",
+    );
+    let db = Database::open(&dsn).unwrap();
+    two_rows(&db);
+    let writer = db.clone();
+    let commit = std::thread::scope(|scope| {
+        let (gate, gates) = mpsc::channel();
+        let (completed, result) = mpsc::channel();
+        scope.spawn(move || {
+            writer.execute("BEGIN", ()).unwrap();
+            writer.execute("INSERT INTO t VALUES (3, 30)", ()).unwrap();
+            gate.send(round_gate(fp::before_commit_marker)).unwrap();
+            completed.send(writer.execute("COMMIT", ())).unwrap();
+        });
+        let (at_marker, append_marker) = gates.recv_timeout(ROUND_TIMEOUT).unwrap();
+        at_marker.recv_timeout(ROUND_TIMEOUT).unwrap();
+
+        let (report, reports) = mpsc::channel();
+        fp::before_retired_wait(move || {
+            append_marker.send(()).unwrap();
+            report
+                .send(result.recv_timeout(ROUND_TIMEOUT).unwrap())
+                .unwrap();
+        });
+        db.close().unwrap();
+        reports.recv_timeout(ROUND_TIMEOUT).unwrap()
+    });
+
+    let log = wal_file(dir.path());
+    let bytes = std::fs::read(&log).unwrap();
+    assert!(whole_records(&bytes));
+    let insert = records(&bytes).into_iter().find_map(|(start, len, flags)| {
+        let entry = WALEntry::decode(
+            0,
+            0,
+            WalFlags::from_byte(flags),
+            &bytes[start + 32..start + len],
+        )
+        .unwrap();
+        (entry.operation == WALOperationType::Insert && entry.row_id == 3).then_some(entry)
+    });
+    let insert = insert.expect("the last drain wrote the late transaction's INSERT");
+    assert!(transaction_marker_end(&log, insert.txn_id, WalFlags::COMMIT_MARKER).is_none());
+
+    let reopened = Database::open(&dsn).unwrap();
+    let ids: Vec<i64> = reopened
+        .query("SELECT id FROM t ORDER BY id", ())
+        .unwrap()
+        .map(|row| row.unwrap().get(0).unwrap())
+        .collect();
+    assert_eq!(ids, [1, 2], "replay after COMMIT={commit:?}");
+    assert!(
+        matches!(commit, Err(Error::WalNotRunning)),
+        "COMMIT={commit:?}, replay={ids:?}"
+    );
 }
 
 #[test]

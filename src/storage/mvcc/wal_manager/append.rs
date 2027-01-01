@@ -15,6 +15,7 @@
 //! Appending records: buffering, writing, syncing, and the cleanup after a
 //! failed write or sync
 
+use parking_lot::MutexGuard;
 use std::fs::File;
 use std::io::Write;
 use std::sync::atomic::Ordering;
@@ -52,11 +53,8 @@ impl WALManager {
         if !always_sync && self.sync_mode == SyncMode::None {
             // Nothing is written or synced at a schema change under
             // sync_mode=none: the unit only enters the buffer whole
-            if self.poisoned.load(Ordering::Acquire) {
-                return Err(poisoned_error());
-            }
             let (lsns, full) = {
-                let mut buffer = self.buffer.lock();
+                let mut buffer = self.buffer_for_append()?;
                 let lsns = self.stamp_unit(&mut buffer, &mut entries)?;
                 (lsns, buffer.len() >= self.flush_trigger as usize)
             };
@@ -142,14 +140,6 @@ impl WALManager {
     }
 
     fn append(&self, record: &RecordHead<'_>, data: RecordData<'_>, durable: bool) -> Result<u64> {
-        if !self.running.load(Ordering::Acquire) {
-            return Err(Error::WalNotRunning);
-        }
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::internal(
-                "WAL is poisoned after a write failure; reopen the database",
-            ));
-        }
         // A schema change commits under the one DDL id, whose record or marker
         // written alone could commit a change that failed, or under its own
         // transaction's id, which only that transaction's marker commits
@@ -198,11 +188,24 @@ impl WALManager {
         Ok(lsn)
     }
 
+    /// Admits an append under the same lock as the final drain.
+    #[inline]
+    fn buffer_for_append(&self) -> Result<MutexGuard<'_, Vec<u8>>> {
+        let buffer = self.buffer.lock();
+        if !self.running.load(Ordering::Acquire) {
+            return Err(Error::WalNotRunning);
+        }
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(poisoned_error());
+        }
+        Ok(buffer)
+    }
+
     /// Takes an encoded record's LSNs, stamps them into its header and
     /// copies it into the buffer, all under the buffer lock. Returns its LSN
     /// and whether the buffer is due to be written
     fn buffer_record(&self, encoded: &mut [u8]) -> Result<(u64, bool)> {
-        let mut buffer = self.buffer.lock();
+        let mut buffer = self.buffer_for_append()?;
         let previous_lsn = self.previous_lsn.load(Ordering::Acquire);
         if self.current_lsn.load(Ordering::Acquire) == u64::MAX {
             return Err(Error::internal(
@@ -252,16 +255,19 @@ impl WALManager {
         let result = 'flush: {
             // Read only on a failure: a commit's flush allocates nothing for it
             let name = || self.current_wal_file.lock().clone();
+            let mut buffer = self.buffer.lock();
+            if CLOSE {
+                self.running.store(false, Ordering::SeqCst);
+            }
             if self.poisoned.load(Ordering::Acquire) {
+                drop(buffer);
                 if wal_file.is_some() {
                     self.clean_failure(&wal_file, &name(), Cut::Keep);
                 }
                 break 'flush self.outcome(lsn, need, poisoned_error());
             }
-            let drained = {
-                let mut buffer = self.buffer.lock();
-                self.drain_locked(&mut wal_file, &mut buffer)
-            };
+            let drained = self.drain_locked(&mut wal_file, &mut buffer);
+            drop(buffer);
             if let Err(e) = drained {
                 if wal_file.is_some() {
                     self.clean_failure(&wal_file, &name(), self.failed_write_cut());
@@ -307,7 +313,6 @@ impl WALManager {
             Ok(())
         };
         if CLOSE {
-            self.running.store(false, Ordering::SeqCst);
             *wal_file = None;
         }
         result
@@ -447,9 +452,9 @@ impl WALManager {
 
     /// Fsync via an already-held `wal_file` guard.
     fn sync_with_file(&self, wal_file: &Option<File>) -> Result<()> {
-        if !self.running.load(Ordering::Acquire) {
-            return Err(Error::WalNotRunning);
-        }
+        let Some(file) = wal_file.as_ref() else {
+            return Err(Error::WalFileClosed);
+        };
 
         #[cfg(any(test, feature = "test-failpoints"))]
         if crate::storage::failpoints::persistence::WAL_SYNC_FAIL
@@ -463,11 +468,9 @@ impl WALManager {
         crate::storage::failpoints::persistence::retired_awaited();
         self.settle_retired()?;
         #[cfg(any(test, feature = "test-failpoints"))]
-        let length = crate::storage::failpoints::persistence::length_to_sync(wal_file.as_ref());
-        if let Some(file) = wal_file.as_ref() {
-            file.sync_all()
-                .map_err(|e| Error::internal(format!("failed to sync WAL: {}", e)))?;
-        }
+        let length = crate::storage::failpoints::persistence::length_to_sync(Some(file));
+        file.sync_all()
+            .map_err(|e| Error::internal(format!("failed to sync WAL: {}", e)))?;
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::storage::failpoints::persistence::file_synced(
             self.path.join(&*self.current_wal_file.lock()),
