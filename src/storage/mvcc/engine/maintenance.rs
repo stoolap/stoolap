@@ -190,9 +190,6 @@ impl MVCCEngine {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn evict_idle_volumes(&self) {
         let epoch = self.eviction_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-        // Publish to global so scanners stamp volumes with the correct epoch.
-        // Use fetch_max so multiple engines only move the global forward.
-        crate::storage::volume::writer::GLOBAL_EVICTION_EPOCH.fetch_max(epoch, Ordering::Relaxed);
         let mgrs = self.segment_managers.read();
         for mgr in mgrs.values() {
             mgr.evict_idle_volumes(epoch, false);

@@ -49,7 +49,7 @@ fn evicted(
             Some(schema),
         )
         .unwrap();
-    for epoch in [0, 3, 6, 9, 12] {
+    for epoch in [0, 3, 6] {
         manager.evict_idle_volumes(epoch, false);
     }
     Arc::clone(&manager.segments_raw()[&1].volume)
@@ -183,7 +183,6 @@ fn a_volume_a_lookup_reaches_keeps_its_unique_index() {
 
 #[test]
 fn a_lookup_through_a_captured_view_keeps_the_shared_index() {
-    use std::sync::atomic::Ordering;
     let dir = tempfile::tempdir().unwrap();
     let (_, path, schema) = built(dir.path());
     let volume = Arc::new(read_volume_from_disk(&path).unwrap());
@@ -209,7 +208,11 @@ fn a_lookup_through_a_captured_view_keeps_the_shared_index() {
         )
         .unwrap();
     let snapshot = manager.statement_snapshot();
-    let epoch = volume.last_access_epoch.load(Ordering::Relaxed) + 3;
+    manager.evict_idle_volumes(0, false);
+    volume
+        .unique_lookup_all(&[1], &[&Value::Integer(20)], |_| true)
+        .unwrap();
+    let epoch = 3;
     manager.evict_idle_volumes(epoch, false);
     let replacement = Arc::clone(&manager.segments_raw()[&1].volume);
     assert!(
@@ -220,6 +223,7 @@ fn a_lookup_through_a_captured_view_keeps_the_shared_index() {
         &volume.unique_indices,
         &replacement.unique_indices
     ));
+    assert_eq!(unique_indexes(&replacement), 1);
     for epoch in epoch + 3..epoch + 9 {
         assert_eq!(
             manager

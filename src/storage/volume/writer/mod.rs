@@ -53,12 +53,6 @@ pub(crate) use unique::{
 };
 pub use unique::{UniqueCandidates, UniqueIndexes};
 
-/// Global eviction epoch. Updated by MVCCEngine::evict_idle_volumes(),
-/// read by VolumeScanner to stamp last_access_epoch correctly.
-/// Using a global avoids threading the epoch through every scan path.
-pub static GLOBAL_EVICTION_EPOCH: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
 /// The timestamp value the stored word `code` stands for, as
 /// `ColumnData::get_value` reads it
 pub(crate) fn timestamp_value(code: i64) -> Value {

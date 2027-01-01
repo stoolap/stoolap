@@ -271,6 +271,46 @@ fn a_clustered_seal_classifies_its_rows_in_id_order() {
     assert_eq!(rows, 3_000);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_new_engines_bloom_does_not_age_on_an_older_engines_clock() {
+    let first = MVCCEngine::new(Config::in_memory());
+    first.open_engine().unwrap();
+    for _ in 0..50 {
+        first.evict_idle_volumes();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::api::Database::open(&format!(
+        "file://{}?cleanup=off&checkpoint_on_close=off",
+        dir.path().display()
+    ))
+    .unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, tag TEXT)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 'alpha'), (2, 'zulu')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let engine = db.engine();
+    let bytes = || {
+        let stats = engine.volume_stats();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].2, "file");
+        stats[0].4
+    };
+    let empty = bytes();
+    let result = db.query("SELECT id FROM t WHERE tag = 'mike'", ()).unwrap();
+    assert_eq!(result.count(), 0);
+    let loaded = bytes();
+    assert!(loaded > empty, "the negative equality loaded the bloom");
+    for _ in 0..3 {
+        engine.evict_idle_volumes();
+        assert_eq!(bytes(), loaded);
+    }
+    engine.evict_idle_volumes();
+    assert_eq!(bytes(), empty, "the fourth local pass drops the bloom");
+}
+
 #[test]
 fn a_compaction_applies_a_tombstone_only_below_the_maintenance_limit() {
     let tombstones = [(1, 9), (2, 10), (3, 11)].into_iter().collect();
