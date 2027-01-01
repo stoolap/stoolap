@@ -122,6 +122,7 @@ const TYPED: &str = "INSERT INTO t VALUES (1, 1, 1.0, '1', '2026-01-01', TRUE, '
 /// Every condition keeps the same rows of the table and of its history
 #[test]
 fn a_condition_keeps_the_rows_it_keeps_of_an_ordinary_table() {
+    let _guard = FailpointGuard::new();
     for sealed in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path());
@@ -186,6 +187,7 @@ fn a_condition_keeps_the_rows_it_keeps_of_an_ordinary_table() {
 /// it, not of the rows the join must keep
 #[test]
 fn an_outer_join_keeps_the_rows_of_its_time() {
+    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     run(
@@ -326,6 +328,32 @@ fn a_read_of_a_few_rows_leaves_the_others_unread() {
         let left = fp::volume_rows_left() - before;
         assert!(left <= count, "{sql}: {left} rows left to scan");
     }
+    let before = fp::volume_rows_left();
+    let whole = "SELECT s FROM t AS OF TIMESTAMP $1";
+    assert_eq!(rows(&db, whole, time).len(), 3_000);
+    let left = fp::volume_rows_left() - before;
+    assert!(left >= 3_000, "{whole}: {left} rows left to scan");
+}
+
+/// A read of four volumes with 100,000 rows gives them to workers
+#[test]
+fn rows_left_to_workers_are_counted_to_their_reader() {
+    use stoolap::storage::Engine;
+
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    run(&db, &["CREATE TABLE t (id INTEGER PRIMARY KEY)"]);
+    for volume in 0..4 {
+        let (first, last) = (volume * 25_000 + 1, (volume + 1) * 25_000);
+        let insert = format!("INSERT INTO t SELECT value FROM generate_series({first}, {last})");
+        run(&db, &[&insert, "PRAGMA CHECKPOINT"]);
+    }
+    let tx = db.engine().begin_transaction().unwrap();
+    let table = tx.get_table("t").unwrap();
+    let before = fp::volume_rows_left();
+    assert_eq!(table.collect_all_rows(None).unwrap().len(), 100_000);
+    assert_eq!(fp::volume_rows_left() - before, 100_000);
 }
 
 /// The plan of each of the two reads: a key of the table, the index of the

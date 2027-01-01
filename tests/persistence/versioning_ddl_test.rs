@@ -16,6 +16,7 @@
 //! and its history table refuse in between, in memory and in files, with
 //! hot and sealed rows, before and after a reopen
 
+use stoolap::test_failpoints::FailpointGuard;
 use stoolap::{Database, Error};
 
 fn run(db: &Database, statements: &[&str]) {
@@ -59,6 +60,7 @@ fn tables(db: &Database) -> Vec<String> {
 /// `check` over a database `setup` has run on: in memory, in files, and in
 /// files closed and opened again, from the log and from a checkpoint
 fn each_database(name: &str, setup: &[&str], check: impl Fn(&Database, &str)) {
+    let _guard = FailpointGuard::new();
     for layout in ["memory", "file", "replayed", "checkpointed"] {
         let dir = tempfile::tempdir().unwrap();
         let dsn = match layout {
@@ -429,6 +431,7 @@ fn a_table_that_cannot_keep_a_history_says_why_and_stays_as_it_was() {
 
 #[test]
 fn a_column_of_a_new_table_cannot_name_the_one_it_takes() {
+    let _guard = FailpointGuard::new();
     let db = Database::open("memory://versioning_names").unwrap();
     for column in [
         "a INTEGER CHECK (valid_from IS NULL)",
@@ -455,6 +458,7 @@ fn a_column_of_a_new_table_cannot_name_the_one_it_takes() {
 
 #[test]
 fn a_table_made_from_a_select_names_the_two_statements() {
+    let _guard = FailpointGuard::new();
     let db = Database::open("memory://versioning_ctas").unwrap();
     run(&db, &PLAIN);
     for sql in [
@@ -511,6 +515,7 @@ fn a_name_that_only_looks_like_a_history_table_is_an_ordinary_table() {
 
 #[test]
 fn a_transaction_creates_no_versioned_table() {
+    let _guard = FailpointGuard::new();
     let db = Database::open("memory://versioning_transaction").unwrap();
     run(&db, &["BEGIN"]);
     refused(
@@ -524,6 +529,7 @@ fn a_transaction_creates_no_versioned_table() {
 
 #[test]
 fn the_versioning_of_a_new_table_follows_its_columns() {
+    let _guard = FailpointGuard::new();
     let db = Database::open("memory://versioning_place").unwrap();
     for sql in [
         "CREATE TABLE t WITH SYSTEM VERSIONING (id INTEGER PRIMARY KEY)",
@@ -542,6 +548,7 @@ fn the_versioning_of_a_new_table_follows_its_columns() {
 fn a_schema_brings_no_hidden_column_of_its_own() {
     use stoolap::core::{DataType, SchemaBuilder};
     use stoolap::storage::Engine;
+    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("file://{}", dir.path().display());
     let db = Database::open(&dsn).unwrap();
@@ -574,6 +581,7 @@ fn a_schema_brings_no_hidden_column_of_its_own() {
 #[test]
 fn add_waits_for_no_creation_still_to_be_undone() {
     const ADD: &str = "ALTER TABLE t ADD SYSTEM VERSIONING";
+    let _guard = FailpointGuard::new();
     // The other connection also drops the table and takes that back, which
     // puts it there again under another transaction's name
     for undone_drop in [false, true] {
@@ -641,6 +649,7 @@ fn a_foreign_key_and_an_id_counter_go_on_under_versioning() {
 /// was: its commit fails, and the same write made again is taken
 #[test]
 fn a_write_open_across_the_change_does_not_commit() {
+    let _guard = FailpointGuard::new();
     for sealed in [false, true] {
         for write in [
             "INSERT INTO t VALUES (3, 30, 'c')",
@@ -681,6 +690,7 @@ fn a_write_open_across_the_change_does_not_commit() {
 
 #[test]
 fn a_prepared_write_follows_the_table_across_the_change() {
+    let _guard = FailpointGuard::new();
     let db = Database::open("memory://versioning_prepared").unwrap();
     run(&db, &PLAIN);
     let insert = db.prepare("INSERT INTO t VALUES ($1, $1, 'p')").unwrap();

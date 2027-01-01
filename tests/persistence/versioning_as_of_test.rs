@@ -280,6 +280,7 @@ fn as_of_skips_order_only_for_an_unordered_row_consumer() {
 
 #[test]
 fn as_of_merges_typed_aggregates_over_the_same_view() {
+    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     run(&db, CREATE);
@@ -361,6 +362,7 @@ fn as_of_merges_typed_aggregates_over_the_same_view() {
 /// hot rows alone leaves both tables' rows to the general read
 #[test]
 fn as_of_names_the_proofs_of_the_groups_it_answers_from() {
+    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     run(&db, CREATE);
@@ -386,6 +388,7 @@ fn as_of_names_the_proofs_of_the_groups_it_answers_from() {
 
 #[test]
 fn each_time_answers_alike_however_its_rows_are_stored() {
+    let _guard = FailpointGuard::new();
     for (layout, seal_each) in [("memory", false), ("file", false), ("sealed", true)] {
         let dir = tempfile::tempdir().unwrap();
         let db = match layout {
@@ -467,6 +470,7 @@ fn a_mixed_read_below_the_reopen_is_refused_with_the_clock_set_back() {
 /// answer
 #[test]
 fn a_mixed_read_below_a_restore_is_refused() {
+    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     run(&db, CREATE);
@@ -514,6 +518,7 @@ fn a_mixed_read_below_a_restore_is_refused() {
 /// own column order
 #[test]
 fn a_time_before_an_added_column_shows_its_default() {
+    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     run(&db, CREATE);

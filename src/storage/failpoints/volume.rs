@@ -1793,16 +1793,30 @@ pub(crate) fn text_probe_key_held(bytes: usize) {
     TEXT_PROBE_KEY_BYTES.fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Process-wide: rows the volumes' pruning left to scan, summed
-static VOLUME_ROWS_LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Rows the volumes' pruning left to one thread's reads, also where workers
+/// scan them for it
+#[derive(Clone, Default)]
+pub(crate) struct VolumeRowsLeft(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
-/// Rows the volumes' pruning left to scan, summed so far
-pub fn volume_rows_left() -> usize {
-    VOLUME_ROWS_LEFT.load(std::sync::atomic::Ordering::Relaxed)
+thread_local! {
+    static VOLUME_ROWS_LEFT: VolumeRowsLeft = VolumeRowsLeft::default();
 }
 
-pub(crate) fn volume_range_pruned(rows: usize) {
-    VOLUME_ROWS_LEFT.fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+impl VolumeRowsLeft {
+    /// The count of this thread, taken before a read hands work to others
+    pub(crate) fn here() -> Self {
+        VOLUME_ROWS_LEFT.with(Clone::clone)
+    }
+
+    pub(crate) fn add(&self, rows: usize) {
+        self.0.fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Rows the volumes' pruning left this thread's reads to scan, summed so far
+pub fn volume_rows_left() -> usize {
+    let left = VolumeRowsLeft::here();
+    left.0.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 thread_local! {
