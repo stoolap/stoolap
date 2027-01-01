@@ -167,7 +167,7 @@ thread_local! {
     static WAL_SYNC_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
-/// Run once on this thread right before its next WAL fsync takes the file lock.
+/// Run once before the next WAL sync request on this thread, outside its locks.
 pub fn before_wal_sync(hook: impl FnOnce() + 'static) {
     WAL_SYNC_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
@@ -177,6 +177,55 @@ pub(crate) fn wal_sync_starting() {
     if let Some(hook) = hook {
         hook();
     }
+}
+
+thread_local! {
+    static FULL_WAL_LEADER_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static FULL_WAL_WAITER_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static FULL_WAL_SYNCED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread after it claims a Full round, before taking the file lock.
+pub fn before_full_wal_leader_flush(hook: impl FnOnce() + 'static) {
+    FULL_WAL_LEADER_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn full_wal_leader_flushing() {
+    run_hook(&FULL_WAL_LEADER_HOOK);
+}
+
+/// Run once after this thread registers to wait for a Full round, outside the state lock.
+pub fn on_full_wal_wait(hook: impl FnOnce() + 'static) {
+    FULL_WAL_WAITER_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn full_wal_waiting() {
+    run_hook(&FULL_WAL_WAITER_HOOK);
+}
+
+/// Run once after this thread syncs a Full round, before its write-only drain.
+pub fn after_full_wal_sync(hook: impl FnOnce() + 'static) {
+    FULL_WAL_SYNCED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn full_wal_synced() {
+    run_hook(&FULL_WAL_SYNCED_HOOK);
+}
+
+thread_local! {
+    static WAL_CLOSE_SYNCED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread after the final WAL sync in close succeeds.
+pub fn after_wal_close_sync(hook: impl FnOnce() + 'static) {
+    WAL_CLOSE_SYNCED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn wal_close_synced() {
+    run_hook(&WAL_CLOSE_SYNCED_HOOK);
 }
 
 thread_local! {
@@ -402,6 +451,10 @@ pub(super) fn reset() {
     CHECKPOINT_WRITE_FAIL.store(false, Release);
     RETIRED_WAL_SYNC_FAIL.store(false, Release);
     WAL_SYNC_HOOK.with(|slot| *slot.borrow_mut() = None);
+    FULL_WAL_LEADER_HOOK.with(|slot| *slot.borrow_mut() = None);
+    FULL_WAL_WAITER_HOOK.with(|slot| *slot.borrow_mut() = None);
+    FULL_WAL_SYNCED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    WAL_CLOSE_SYNCED_HOOK.with(|slot| *slot.borrow_mut() = None);
     WAL_SWAP_HOOK.with(|slot| *slot.borrow_mut() = None);
     WAL_SWAPPED_HOOK.with(|slot| *slot.borrow_mut() = None);
     RECORD_BUFFERED_HOOK.with(|slot| *slot.borrow_mut() = None);

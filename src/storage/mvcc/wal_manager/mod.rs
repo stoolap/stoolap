@@ -30,6 +30,8 @@ use crate::storage::{PersistenceConfig, SyncMode};
 mod append;
 mod checkpoint;
 mod files;
+#[cfg(not(target_arch = "wasm32"))]
+mod full_commit;
 mod record;
 mod replay;
 mod scan;
@@ -117,6 +119,8 @@ pub struct WALManager {
     written_lsn: AtomicU64,
     /// The highest LSN durable: its file and every earlier one synced
     synced_lsn: AtomicU64,
+    #[cfg(not(target_arch = "wasm32"))]
+    full_commits: full_commit::Rounds,
     /// The LSN of the last record put in the buffer, read where it drains
     buffered_lsn: AtomicU64,
     /// Once the failure that poisoned the log is cleaned up: whether every
@@ -314,6 +318,8 @@ impl WALManager {
             poisoned: AtomicBool::new(false),
             written_lsn: AtomicU64::new(initial_lsn),
             synced_lsn: AtomicU64::new(initial_lsn),
+            #[cfg(not(target_arch = "wasm32"))]
+            full_commits: full_commit::Rounds::default(),
             buffered_lsn: AtomicU64::new(initial_lsn),
             failure_cleaned: Mutex::new(None),
             retired_cut_failed: AtomicBool::new(false),
@@ -375,26 +381,19 @@ impl WALManager {
             return Ok(()); // Already closed
         }
 
-        // Everything appended is written and synced, unless the log failed:
-        // then it is only cleaned up, and the close reports the failure
-        // after the handle is released
-        let closed = self
-            .flush_and_maybe_sync(
-                self.current_lsn.load(Ordering::Acquire),
-                Need::OwnSync,
-                true,
-                None,
-            )
-            .and_then(|()| {
-                if self.poisoned.load(Ordering::Acquire) {
-                    Err(self.failure_error(poisoned_error()))
-                } else {
-                    Ok(())
-                }
-            });
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::storage::failpoints::persistence::wal_sync_starting();
+        let closed = self.flush_round::<true>(
+            self.current_lsn.load(Ordering::Acquire),
+            Need::OwnSync,
+            true,
+            None,
+        );
 
-        self.running.store(false, Ordering::SeqCst);
-        *self.wal_file.lock() = None;
+        #[cfg(any(test, feature = "test-failpoints"))]
+        if closed.is_ok() {
+            crate::storage::failpoints::persistence::wal_close_synced();
+        }
         closed
     }
 
