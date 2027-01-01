@@ -771,6 +771,7 @@ pub(crate) fn index_visited() {
 thread_local! {
     static REMOVAL_HISTORY_READS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
     static REMOVAL_HISTORY_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static KEY_PAGE_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMMIT_INDEX_REMOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMMIT_INDEX_ADDED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RESTORE_ADD_REFUSED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -784,6 +785,16 @@ pub fn before_removal_history_read(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn removal_history_read_next() {
     run_hook(&REMOVAL_HISTORY_READ_HOOK);
+}
+
+/// Run once on this thread when its next read of a key AS OF has searched
+/// the bounds of the key's id pages and has not yet read the ids between two
+pub fn before_key_page_read(hook: impl FnOnce() + 'static) {
+    KEY_PAGE_READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn key_page_read_next() {
+    run_hook(&KEY_PAGE_READ_HOOK);
 }
 
 /// Run once on this thread when its next single-row commit has taken a

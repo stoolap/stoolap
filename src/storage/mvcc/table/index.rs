@@ -95,6 +95,9 @@ pub(super) fn first_equals(key: &[Value], value: &Value) -> bool {
         .is_some_and(|first| first.cmp(value) == std::cmp::Ordering::Equal)
 }
 
+/// The row a search ends at, with its id
+type FoundRow = Option<(i64, Row)>;
+
 /// A bound on a column's values with its inclusiveness, None for no bound
 type KeyBound<'a> = Option<(&'a Value, bool)>;
 
@@ -488,12 +491,21 @@ impl MVCCTable {
         if plan.names_keys() {
             return self.read_plan(plan, expr, None);
         }
+        self.while_indexes_hold(|history| self.read_plan(plan, expr, history))
+    }
+
+    /// What `read` gives of the indexes, under the rule of
+    /// [`Self::read_indexes`]
+    fn while_indexes_hold<T>(
+        &self,
+        read: impl FnOnce(Option<&HistoryProbe<'_>>) -> Option<T>,
+    ) -> Option<T> {
         let epoch = self.committed_candidate_epoch()?;
         let history = self
             .view
             .as_ref()
             .map(|view| HistoryProbe::new(&self.version_store, view));
-        let row_ids = self.read_plan(plan, expr, history.as_ref())?;
+        let answer = read(history.as_ref())?;
         if history.as_ref().is_some_and(HistoryProbe::declined)
             || self.committed_candidate_epoch() != Some(epoch)
         {
@@ -503,7 +515,92 @@ impl MVCCTable {
         if history.is_some() {
             crate::storage::failpoints::mvcc::view_index_lookup_answered();
         }
-        Some(row_ids)
+        Some(answer)
+    }
+
+    /// The ids, in order, among which `index` leaves the first row past the
+    /// time of `asks`, and the row that answers when none of them does: of a
+    /// key with many ids only those between two of its bounds are read. None
+    /// when the index does not answer so
+    pub(super) fn ids_around_time(
+        &self,
+        index: &dyn Index,
+        asks: &KeyPast,
+        deadline: Deadline,
+    ) -> Result<Option<(RowIdVec, FoundRow)>> {
+        let key = Value::Integer(asks.key.1);
+        let read = |history: Option<&HistoryProbe<'_>>| {
+            let mut ids = RowIdVec::new();
+            let mut past = None;
+            if index.equal_ids_or_bounds(&key, &mut ids)? {
+                let (before, first) = match self.search_past(asks, &ids, deadline) {
+                    Ok(found) => found,
+                    Err(error) => return Some(Err(error)),
+                };
+                #[cfg(feature = "test-failpoints")]
+                crate::storage::failpoints::mvcc::hot_index_ids_add(ids.len());
+                ids.clear();
+                let end = first.as_ref().map(|(id, _)| *id);
+                #[cfg(feature = "test-failpoints")]
+                crate::storage::failpoints::mvcc::key_page_read_next();
+                index.equal_ids_between(&key, before, end, &mut ids);
+                past = first;
+            }
+            #[cfg(feature = "test-failpoints")]
+            crate::storage::failpoints::mvcc::hot_index_ids_add(ids.len());
+            if let Some(history) = history {
+                history.merge(index, &mut ids, &|stored| first_equals(stored, &key));
+            }
+            if let Some((end, _)) = &past {
+                let kept = ids.partition_point(|id| id < end);
+                ids.truncate(kept);
+            }
+            Some(Ok((ids, past)))
+        };
+        self.while_indexes_hold(read).transpose()
+    }
+
+    /// The first row past the time of `asks` among those `ids` names, which
+    /// are in order, and the last id seen of a row that is not past it
+    pub(super) fn search_past(
+        &self,
+        asks: &KeyPast,
+        ids: &[i64],
+        deadline: Deadline,
+    ) -> Result<(Option<i64>, FoundRow)> {
+        let schema = &self.cached_schema;
+        let (mut low, mut high) = (0, ids.len());
+        let (mut before, mut found) = (None, None);
+        while low < high {
+            // The first row at or after the middle that this read sees
+            let mid = low + (high - low) / 2;
+            let mut seen = None;
+            for (at, &id) in ids.iter().enumerate().take(high).skip(mid) {
+                deadline.charge(DeadlineSite::StorageRead, 1)?;
+                #[cfg(any(test, feature = "test-failpoints"))]
+                crate::storage::failpoints::volume::key_version_asked();
+                let version = self.version_store.get_visible_version(id, self.reader());
+                if let Some(version) = version.filter(|version| !version.is_deleted()) {
+                    let row = self.normalize_row_to_schema(version.data, schema);
+                    if asks.has_key(&row) {
+                        seen = Some((at, id, row));
+                        break;
+                    }
+                }
+            }
+            match seen {
+                Some((at, id, row)) if !asks.is_past(&row) => {
+                    before = Some(id);
+                    low = at + 1;
+                }
+                Some((_, id, row)) => {
+                    found = Some((id, row));
+                    high = mid;
+                }
+                None => high = mid,
+            }
+        }
+        Ok((before, found))
     }
 
     /// The ids `plan` reads for `expr`, each read taking its values from

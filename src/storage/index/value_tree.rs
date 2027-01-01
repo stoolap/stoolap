@@ -25,7 +25,7 @@ use crate::common::smart_string::cmp_bytes;
 use crate::core::value::float_word;
 use crate::core::{DataType, Value};
 
-use super::id_list::{GroupIds, IdList};
+use super::id_list::{between, fill, GroupIds, IdList};
 
 /// Keys of a leaf, and separators of an inner node, before it splits
 const LEAF_MAX: usize = 64;
@@ -94,6 +94,30 @@ impl Ids {
                 }
             }
             Ids::Many(list) => list.copy_past_into(after, max, out),
+        }
+    }
+
+    /// As [`IdList::copy_or_bounds_into`]
+    pub fn copy_or_bounds_into(&self, out: &mut Vec<i64>) -> Result<bool, usize> {
+        match self {
+            Ids::One(id) => fill(std::iter::once(std::slice::from_ref(id)), out).map(|()| false),
+            Ids::Many(list) => list.copy_or_bounds_into(out),
+        }
+    }
+
+    /// As [`IdList::copy_between_into`]
+    pub fn copy_between_into(
+        &self,
+        after: Option<i64>,
+        before: Option<i64>,
+        out: &mut Vec<i64>,
+    ) -> Result<(), usize> {
+        match self {
+            Ids::One(id) => {
+                let one = between(std::slice::from_ref(id), after, before);
+                fill(std::iter::once(one), out)
+            }
+            Ids::Many(list) => list.copy_between_into(after, before, out),
         }
     }
 
