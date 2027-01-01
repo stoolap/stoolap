@@ -852,13 +852,254 @@ fn ids_are_looked_for_in_an_undecided_volume_without_ordering_it() {
         (1, segment_holding(&[1, 2], None)),
         (2, undecided(unordered)),
     ];
-    *mgr.segments.write() = Arc::new(segments.into_iter().collect());
-    let missing = |ids: &[i64]| mgr.first_in_no_volume(ids.iter().copied());
+    list(&mgr, segments);
+    let missing = |ids: &[i64]| look_for(&mgr, ids, Deadline::NONE).unwrap();
     assert_eq!(missing(&[9, 2, 7]), None);
     assert_eq!(missing(&[9, 6, 2, 3]), Some(3));
     assert_eq!(missing(&[7, 5]), Some(5), "5 has only a dead copy");
     let segments = mgr.segments_raw();
     assert!(segments[&2].volume.meta.row_order.get().is_none());
+}
+
+/// Makes `segments` the table's, in the map and in the manifest
+fn list(mgr: &SegmentManager, segments: impl IntoIterator<Item = (u64, ColdSegment)>) {
+    let segments: KeyMap<u64, ColdSegment> = segments.into_iter().collect();
+    for (&id, cs) in &segments {
+        let ids: Vec<i64> = cs.volume.meta.row_ids.iter().collect();
+        mgr.manifest.write().add_segment(meta_for_ids(id, &ids));
+    }
+    *mgr.segments.write() = Arc::new(segments);
+}
+
+/// `first_in_no_volume` as an UPDATE's claims ask it, `LOOKED` from zero
+fn look_for(mgr: &SegmentManager, ids: &[i64], by: Deadline) -> crate::core::Result<Option<i64>> {
+    LOOKED.with(|n| n.set((0, 0)));
+    mgr.first_in_no_volume(ids.iter().copied(), (by, DeadlineSite::StorageUpdate))
+}
+
+#[test]
+fn a_map_taken_under_a_fence_goes_once_after_the_outermost_is_let_go() {
+    use crate::storage::failpoints::volume::before_kept_maps_go;
+    let outer = Arc::new(SegmentManager::new("t", None));
+    let inner = SegmentManager::new("u", None);
+    // The second time finds the thread's list empty again
+    for _ in 0..2 {
+        let held = outer.acquire_seal_read();
+        let nested = inner.acquire_seal_read();
+        // More than are kept whole, each taken twice
+        let taken = [(); 7].map(|()| {
+            let segment = segment_holding(&[1], None);
+            let volume = Arc::downgrade(&segment.volume);
+            *inner.segments.write() = Arc::new([(1, segment)].into_iter().collect());
+            drop(inner.segments_raw());
+            drop(inner.segments_raw());
+            volume
+        });
+        *inner.segments.write() = Arc::new(KeyMap::default());
+        let holders = || taken.each_ref().map(std::sync::Weak::strong_count);
+        drop(nested);
+        assert_eq!(holders(), [1; 7], "the outer fence is still held");
+        let free = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (slot, fence) = (std::rc::Rc::clone(&free), Arc::clone(&outer));
+        before_kept_maps_go(move || slot.set(fence.seal_fence.try_write().is_some()));
+        drop(held);
+        assert!(free.get(), "a map went before the fence was free");
+        assert_eq!(holders(), [0; 7]);
+    }
+}
+
+#[test]
+fn a_map_under_a_fence_is_kept_for_its_new_files_and_whole_only_the_first_few() {
+    use super::super::side_index::{Domain, KeyKind, SideTarget};
+    use super::super::writer::VolumeFile;
+    use crate::storage::failpoints::volume::{kept_at_fence_ends, kept_maps_compared};
+    let _serial = secondary::tests::SERIAL.lock();
+    let dir = tempfile::tempdir().unwrap();
+    let target = SideTarget {
+        identity: 1,
+        kind: KeyKind::OrderedI64,
+        components: smallvec::smallvec![(0, Domain::Integer)],
+    };
+    let path = dir.path().join("vol_1.vol");
+    let side = || {
+        secondary::build_side_for(&volume_of(&[1]), &path, 1, std::slice::from_ref(&target))
+            .unwrap()
+            .unwrap()
+    };
+    let (x, y, z) = (side(), side(), side());
+    let file = |name: &str| VolumeFile::shared(&dir.path().join(name));
+    let (a, b, c, d) = (file("a"), file("b"), file("c"), file("d"));
+    // Every segment is another form of its volume
+    let on = |file: &Arc<VolumeFile>, side: Option<&Arc<secondary::IndexFile>>| ColdSegment {
+        file: Some(Arc::clone(file)),
+        side: side.map(Arc::clone),
+        ..segment_holding(&[1], None)
+    };
+    let steps = [
+        ("the first", vec![(1, on(&a, None)), (2, on(&b, None))], 1),
+        ("reloaded", vec![(1, on(&a, None)), (2, on(&b, None))], 0),
+        ("again", vec![(1, on(&a, None)), (2, on(&b, None))], 0),
+        ("one removed", vec![(1, on(&a, None))], 0),
+        ("another file", vec![(1, on(&c, None))], 1),
+        ("a side attached", vec![(1, on(&a, Some(&x)))], 1),
+        ("reloaded with it", vec![(1, on(&a, Some(&x)))], 0),
+        ("another side", vec![(1, on(&a, Some(&y)))], 1),
+        ("a fifth with a file", vec![(1, on(&d, Some(&x)))], 0),
+        ("a side with it", vec![(1, on(&d, Some(&z)))], 0),
+        ("no file", vec![(1, segment_holding(&[1], None))], 0),
+        ("the side again", vec![(1, on(&d, Some(&z)))], 0),
+    ];
+    let (_, no_file, _) = steps.iter().find(|step| step.0 == "no file").unwrap();
+    let volume = Arc::downgrade(&no_file[0].1.volume);
+    let mgr = SegmentManager::new("t", None);
+    let fence = mgr.acquire_seal_read();
+    let mut maps = Vec::new();
+    for (step, segments, whole) in steps {
+        *mgr.segments.write() = Arc::new(segments.into_iter().collect());
+        let compared = kept_maps_compared();
+        for _ in 0..4 {
+            drop(mgr.segments_raw());
+        }
+        assert_eq!(kept_maps_compared() - compared, 1, "{step}: walked once");
+        maps.push((step, whole, Arc::downgrade(&*mgr.segments.read())));
+    }
+    *mgr.segments.write() = Arc::new(KeyMap::default());
+    for (step, whole, map) in &maps {
+        assert_eq!(map.strong_count(), *whole, "{step}");
+    }
+    let files = [a, b, c, d].map(|file| Arc::downgrade(&file));
+    let sides = [x, y, z].map(|side| Arc::downgrade(&side));
+    let holders = || {
+        let files = files.iter().map(std::sync::Weak::strong_count);
+        let sides = sides.iter().map(std::sync::Weak::strong_count);
+        files.chain(sides).chain([volume.strong_count()])
+    };
+    assert!(
+        holders().all(|n| n > 0),
+        "{:?}",
+        holders().collect::<Vec<_>>()
+    );
+    let before = kept_at_fence_ends();
+    drop(fence);
+    let kept = kept_at_fence_ends();
+    assert_eq!((kept.0 - before.0, kept.1 - before.1), (4, 3));
+    assert!(maps.iter().all(|(_, _, map)| map.strong_count() == 0));
+    assert!(
+        holders().all(|n| n == 0),
+        "{:?}",
+        holders().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_volume_whose_ids_do_not_meet_the_ones_looked_for_is_not_looked_in() {
+    let mgr = SegmentManager::new("t", None);
+    // Volume n holds 100n + 3, 100n + 1 and 100n + 2, their order undecided
+    let volume = |n: i64| ColdSegment {
+        volume: volume_of(&[100 * n + 3, 100 * n + 1, 100 * n + 2]),
+        ..segment_holding(&[1], None)
+    };
+    list(&mgr, (1..=8).map(|n| (n as u64, undecided(volume(n)))));
+    let looked = |ids: &[i64]| {
+        let missing = look_for(&mgr, ids, Deadline::NONE).unwrap();
+        (missing, LOOKED.with(|n| n.get().0))
+    };
+    assert_eq!(looked(&[50]), (Some(50), 0), "before every volume");
+    assert_eq!(looked(&[250]), (Some(250), 0), "between two");
+    assert_eq!(looked(&[804, 900]), (Some(804), 0), "past every volume");
+    assert_eq!(looked(&[301]), (None, 1), "the smallest id of one");
+    assert_eq!(looked(&[303]), (None, 1), "the largest id of one");
+    assert_eq!(looked(&[203, 302, 401]), (None, 3), "one in each of three");
+}
+
+#[test]
+fn a_look_for_ids_past_its_deadline_reads_none() {
+    let mgr = SegmentManager::new("t", None);
+    let unordered = ColdSegment {
+        volume: volume_of(&[9, 5, 7]),
+        ..segment_holding(&[1], None)
+    };
+    list(&mgr, [(1, undecided(unordered))]);
+    let passed = Deadline::at(Some(crate::common::time_compat::Instant::now()));
+    // 50 is in no volume's range, so nothing but taking it is left to charge
+    for id in [7, 50] {
+        let looked = look_for(&mgr, &[id], passed);
+        assert!(matches!(looked, Err(crate::core::Error::QueryCancelled)));
+        assert_eq!(LOOKED.with(|n| n.get()), (0, 0), "{id}");
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_look_for_ids_makes_room_for_many_volumes_without_the_manifest_lock() {
+    use crate::storage::failpoints::volume::after_many_volumes_room_made;
+    let mgr = Arc::new(SegmentManager::new("t", None));
+    list(
+        &mgr,
+        (1..=18).map(|n| (n as u64, segment_holding(&[n], None))),
+    );
+    let added = Arc::clone(&mgr);
+    after_many_volumes_room_made(move || {
+        let mut manifest = added.manifest.try_write().expect("the lock is held");
+        manifest.add_segment(meta_for_ids(19, &[19]));
+        let mut segments = KeyMap::clone(&added.segments.read());
+        segments.insert(19, segment_holding(&[19], None));
+        *added.segments.write() = Arc::new(segments);
+    });
+    let ids: Vec<i64> = (1..=19).collect();
+    assert_eq!(look_for(&mgr, &ids, Deadline::NONE).unwrap(), None);
+    assert_eq!(LOOKED.with(|n| n.get().0), 19);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_look_for_ids_is_charged_by_the_beat_in_every_volume_it_reads() {
+    use crate::common::failpoints::{an_hour_away, pass_deadline_after_here};
+    let _guard = crate::storage::failpoints::guard();
+    let many = 3 * CHARGE_BEAT as i64;
+    // Too far apart to be packed, so whether they ascend is asked of each
+    let ascending: Vec<i64> = (0..many).map(|n| n << 32).collect();
+    let mut last_apart = ascending.clone();
+    last_apart.swap(many as usize - 2, many as usize - 1);
+    // Each beat's ids ascend, and only the first two beats' meet out of order
+    let mut beats_apart = ascending.clone();
+    beats_apart.swap(CHARGE_BEAT - 1, CHARGE_BEAT);
+    let descending: Vec<i64> = ascending.iter().rev().copied().collect();
+    let below: Vec<i64> = (-many..0).collect();
+    let (one, late) = (&ascending[1..2], &ascending[many as usize - 2..][..1]);
+    let past = &ascending[CHARGE_BEAT - 1..][..1];
+    // Taking the ids, listing the volumes, comparing the volume's ids, then
+    // searching for the ids or gathering them and walking the volume
+    for (held, order_known, asked, missing, beats) in [
+        (&ascending, true, &ascending[..], None, 3 + 1 + 3),
+        (&ascending, true, &below[..], Some(-many), 3 + 1),
+        (&ascending, false, one, None, 1 + 1 + 3 + 1),
+        (&last_apart, false, late, None, 1 + 1 + 3 + 1 + 3),
+        (&beats_apart, false, past, None, 1 + 1 + 2 + 1 + 2),
+        (&descending, false, one, None, 1 + 1 + 1 + 1 + 3),
+    ] {
+        let mgr = SegmentManager::new("t", None);
+        let cs = ColdSegment {
+            volume: volume_of(held),
+            ..segment_holding(&[1], None)
+        };
+        let cs = if order_known { cs } else { undecided(cs) };
+        assert_eq!(cs.volume.meta.row_order.get().is_some(), order_known);
+        list(&mgr, [(1, cs)]);
+        for charges in 0..=beats {
+            pass_deadline_after_here(DeadlineSite::StorageUpdate, charges);
+            let looked = look_for(&mgr, asked, an_hour_away());
+            let read = LOOKED.with(|n| n.get().1);
+            assert!(read <= charges * CHARGE_BEAT, "{read} ids, {charges} paid");
+            match charges < beats {
+                true => assert!(matches!(looked, Err(crate::core::Error::QueryCancelled))),
+                false => assert_eq!(looked.unwrap(), missing),
+            }
+        }
+        let segments = mgr.segments_raw();
+        let decided = segments[&1].volume.meta.row_order.get().is_some();
+        assert_eq!(decided, order_known, "the look decided the volume's order");
+    }
 }
 
 #[test]

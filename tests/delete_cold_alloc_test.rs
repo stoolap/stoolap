@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A DELETE allocates nothing while it decides a round under the seal
-//! fence or reads its transaction's pending tombstones, and a DELETE of
-//! hot rows allocates no more than before
+//! A DELETE allocates nothing in the two sections under the seal fence that
+//! list a round's volumes and decide whether it stood, nor while it reads its
+//! transaction's pending tombstones; its claims under the fence are not
+//! counted. A DELETE of hot rows allocates no more than before
 
 // The jemalloc feature, on by default, sets the library's own global allocator
 #![cfg(all(feature = "test-failpoints", not(feature = "jemalloc")))]
@@ -33,7 +34,7 @@ use stoolap::Database;
 struct Counting;
 
 thread_local! {
-    static UNDER_FENCE: Cell<usize> = const { Cell::new(0) };
+    static IN_ROUND_SECTIONS: Cell<usize> = const { Cell::new(0) };
     static UNDER_PENDING_LOCK: Cell<usize> = const { Cell::new(0) };
     static ALL: Cell<usize> = const { Cell::new(0) };
 }
@@ -42,7 +43,7 @@ impl Counting {
     fn count() {
         let _ = ALL.try_with(|n| n.set(n.get() + 1));
         if in_recheck_fence_section() {
-            let _ = UNDER_FENCE.try_with(|n| n.set(n.get() + 1));
+            let _ = IN_ROUND_SECTIONS.try_with(|n| n.set(n.get() + 1));
         }
         if in_pending_set_lock() {
             let _ = UNDER_PENDING_LOCK.try_with(|n| n.set(n.get() + 1));
@@ -69,8 +70,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
-fn under_fence() -> usize {
-    UNDER_FENCE.with(Cell::get)
+/// Allocations in the sections that list a round's volumes and decide it
+fn in_round_sections() -> usize {
+    IN_ROUND_SECTIONS.with(Cell::get)
 }
 
 /// A file database with (1, 0, 10), (2, 0, 20) and (3, 0, 30) sealed
@@ -103,22 +105,43 @@ fn drop_x_apart(db: &Database) -> bool {
 }
 
 #[test]
-fn a_delete_allocates_nothing_deciding_a_round_under_the_fence() {
+fn a_delete_allocates_nothing_listing_and_deciding_a_round() {
     let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed_t(dir.path());
     db.engine().cold_volumes_for_test("t");
-    let before = under_fence();
+    let before = in_round_sections();
     assert_eq!(db.execute("DELETE FROM t WHERE v >= 20", ()).unwrap(), 2);
     assert_eq!(
-        under_fence() - before,
+        in_round_sections() - before,
         0,
-        "allocations while the DELETE decided a round under the seal fence"
+        "allocations while the DELETE listed a round's volumes or decided it"
     );
 }
 
 #[test]
-fn a_delete_refused_for_a_column_change_allocates_nothing_under_the_fence() {
+fn a_delete_over_many_volumes_allocates_nothing_listing_and_deciding_a_round() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = sealed_t(dir.path());
+    for id in 4..10 {
+        db.execute("INSERT INTO t VALUES (?, 0, 40)", (id,))
+            .unwrap();
+        db.engine().seal_for_test().unwrap();
+    }
+    assert_eq!(db.engine().volume_stats().len(), 7);
+    db.engine().cold_volumes_for_test("t");
+    let before = in_round_sections();
+    assert_eq!(db.execute("DELETE FROM t WHERE v >= 20", ()).unwrap(), 8);
+    assert_eq!(
+        in_round_sections() - before,
+        0,
+        "allocations while the DELETE listed a round's volumes or decided it"
+    );
+}
+
+#[test]
+fn a_delete_refused_for_a_column_change_allocates_nothing_deciding_its_round() {
     let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed_t(dir.path());
@@ -126,7 +149,7 @@ fn a_delete_refused_for_a_column_change_allocates_nothing_under_the_fence() {
     let dropped = Rc::new(Cell::new(false));
     let slot = Rc::clone(&dropped);
     after_cold_round_prepared(move || slot.set(drop_x_apart(&ddl)));
-    let before = under_fence();
+    let before = in_round_sections();
     let deleted = db.execute("DELETE FROM t WHERE v >= 20", ());
     assert!(
         dropped.get(),
@@ -137,14 +160,14 @@ fn a_delete_refused_for_a_column_change_allocates_nothing_under_the_fence() {
         "{deleted:?}"
     );
     assert_eq!(
-        under_fence() - before,
+        in_round_sections() - before,
         0,
-        "allocations while the DELETE refused a column change under the seal fence"
+        "allocations while the DELETE decided its round and refused a column change"
     );
 }
 
 #[test]
-fn an_update_refused_for_a_column_change_allocates_nothing_under_the_fence() {
+fn an_update_refused_for_a_column_change_allocates_nothing_deciding_its_round() {
     let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed_t(dir.path());
@@ -152,7 +175,7 @@ fn an_update_refused_for_a_column_change_allocates_nothing_under_the_fence() {
     let dropped = Rc::new(Cell::new(false));
     let slot = Rc::clone(&dropped);
     after_cold_round_prepared(move || slot.set(drop_x_apart(&ddl)));
-    let before = under_fence();
+    let before = in_round_sections();
     let updated = db.execute("UPDATE t SET v = v + 1 WHERE v >= 20", ());
     assert!(
         dropped.get(),
@@ -163,9 +186,9 @@ fn an_update_refused_for_a_column_change_allocates_nothing_under_the_fence() {
         "{updated:?}"
     );
     assert_eq!(
-        under_fence() - before,
+        in_round_sections() - before,
         0,
-        "allocations while the UPDATE refused a column change under the seal fence"
+        "allocations while the UPDATE decided its round and refused a column change"
     );
 }
 

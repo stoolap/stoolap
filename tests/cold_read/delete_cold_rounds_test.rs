@@ -24,7 +24,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use stoolap::core::Error;
-use stoolap::executor::Deadline;
+use stoolap::executor::{Deadline, DeadlineSite};
 use stoolap::storage::mvcc::registry::CommitCut;
 use stoolap::storage::traits::{Engine, FoundVersions, ScanAccess, VersionMark};
 use stoolap::test_failpoints::{
@@ -36,7 +36,7 @@ use stoolap::Database;
 
 const WATCHDOG: Duration = Duration::from_secs(10);
 
-fn open(dir: &Path) -> Database {
+pub(super) fn open(dir: &Path) -> Database {
     open_with(dir, "")
 }
 
@@ -52,7 +52,7 @@ fn open_with(dir: &Path, clause: &str) -> Database {
 }
 
 /// Commits `rows` as `(id, 0, v)` and seals them into one volume
-fn seal_rows(db: &Database, rows: &[(i64, i64)]) {
+pub(super) fn seal_rows(db: &Database, rows: &[(i64, i64)]) {
     let values: Vec<String> = rows
         .iter()
         .map(|(id, v)| format!("({id}, 0, {v})"))
@@ -89,7 +89,7 @@ fn file_reads() -> (usize, usize) {
     (volumes.0 + blocks.0, volumes.1 + blocks.1)
 }
 
-fn delta(after: (usize, usize), before: (usize, usize)) -> (usize, usize) {
+pub(super) fn delta(after: (usize, usize), before: (usize, usize)) -> (usize, usize) {
     (after.0 - before.0, after.1 - before.1)
 }
 
@@ -299,20 +299,24 @@ fn a_row_another_transaction_deleted_and_collected_while_prepared_is_a_write_con
 }
 
 /// From another thread: deletes the row and commits, collects its hot version
-/// and compacts; whether all of it was done and the tombstone was applied
-fn delete_and_compact_away_apart(db: &Database, id: i64) -> bool {
+/// and compacts; whether all of it was done, the tombstone was applied and
+/// the volumes without the row were published
+pub(super) fn delete_and_compact_away_apart(db: &Database, id: i64) -> bool {
     let db = db.clone();
     on_thread(move || {
         db.execute("DELETE FROM t WHERE id = $1", (id,)).unwrap();
         let (removed, applied) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+        let published = Rc::new(Cell::new(false));
         let slot = Rc::clone(&removed);
         stoolap::test_failpoints::after_gc_rows_removed(move || slot.set(true));
         db.execute("VACUUM", ()).unwrap();
         let slot = Rc::clone(&applied);
         stoolap::test_failpoints::after_compaction_dedup(move |pairs| slot.set(pairs));
+        let slot = Rc::clone(&published);
+        stoolap::test_failpoints::after_compaction_published(move || slot.set(true));
         db.engine().compact_for_test().unwrap();
-        (removed.get(), applied.get())
-    }) == Some((true, 1))
+        (removed.get(), applied.get(), published.get())
+    }) == Some((true, 1, true))
 }
 
 /// Rows 1 and 2 sealed in one volume and row 3 in another, then `sql` run
@@ -796,6 +800,232 @@ fn a_volume_retired_after_the_round_stood_is_let_go_outside_the_fence() {
         stores.0 > 0,
         "the DELETE let go of no loaded volume it held last"
     );
+}
+
+/// Seals rows 1 to 40 so that row 3, then row 4, can be compacted away
+pub(super) fn seal_for_two_compactions(db: &Database) {
+    seal_rows(db, &[(1, 10), (2, 20), (4, 40)]);
+    seal_rows(db, &[(3, 30)]);
+    // Too large to join the others, yet with it one of them is not alone
+    seal_rows(db, &(5..=40).map(|id| (id, 50)).collect::<Vec<_>>());
+}
+
+/// Compacts row 3 away once this thread's next write round stood, so its
+/// claims look for their rows in the new volumes, and row 4 while they look,
+/// which retires those; tells whether both compactions were done
+pub(super) fn compact_twice_after_the_round(db: &Database) -> Rc<Cell<bool>> {
+    let other = db.clone();
+    let done = Rc::new(Cell::new(false));
+    let slot = Rc::clone(&done);
+    stoolap::test_failpoints::after_cold_round_settled(move || {
+        let first = delete_and_compact_away_apart(&other, 3);
+        stoolap::test_failpoints::after_claim_volumes_taken(move || {
+            slot.set(first && delete_and_compact_away_apart(&other, 4));
+        });
+    });
+    done
+}
+
+/// Runs `sql` with `compact_twice_after_the_round`: the rows changed, whether
+/// both compactions were done, and the volume files `sql` let go last as
+/// (outside, under) the seal fence
+fn run_with_two_compactions(sql: &str) -> (i64, bool, (usize, usize)) {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    seal_for_two_compactions(&db);
+    let done = compact_twice_after_the_round(&db);
+    let files = volume_file_drops_by_fence();
+    let changed = db.execute(sql, ()).unwrap();
+    let files = delta(volume_file_drops_by_fence(), files);
+    (changed, done.get(), files)
+}
+
+#[test]
+fn a_volume_retired_while_the_claims_look_in_it_is_let_go_outside_the_fence() {
+    let statements = [
+        ("UPDATE t SET x = 7 WHERE id = 1", 1),
+        // Row 1 stays as it is and row 2 changes: each half looks by itself
+        ("UPDATE t SET x = id - 1 WHERE v <= 20", 2),
+        ("DELETE FROM t WHERE id = 1", 1),
+        ("DELETE FROM t WHERE v <= 20", 2),
+    ];
+    let ran = statements.map(|(sql, _)| (sql, run_with_two_compactions(sql)));
+    // Two files of the round and one of the claims
+    let expected = statements.map(|(sql, changed)| (sql, (changed, true, (3, 0))));
+    assert_eq!(ran, expected);
+}
+
+/// Runs `write` on a table whose rows 1 and 2 are sealed, with a deadline
+/// that passes at `site` once its claims look for their rows in the volumes;
+/// whether it was cancelled, and whether row 1 was free for another
+/// transaction before it ended
+fn cancelled_while_the_claims_look(
+    site: DeadlineSite,
+    write: impl FnOnce(&mut dyn stoolap::storage::traits::Table) -> stoolap::core::Result<i32>,
+) -> (bool, bool) {
+    use stoolap::test_failpoints::{after_claim_volumes_taken, pass_deadline_at_here};
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    seal_rows(&db, &[(1, 10), (2, 20)]);
+    seal_rows(&db, &[(3, 30)]);
+    let other = db.clone();
+    stoolap::test_failpoints::after_cold_round_settled(move || {
+        assert!(delete_and_compact_away_apart(&other, 3));
+        after_claim_volumes_taken(move || pass_deadline_at_here(site));
+    });
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let mut table = txn.get_table("t").unwrap();
+    let written = write(&mut *table);
+    stoolap::test_failpoints::keep_deadlines();
+    let free = execute_apart(&db, "UPDATE t SET x = 5 WHERE id = 1");
+    drop(table);
+    txn.rollback().unwrap();
+    (matches!(written, Err(Error::QueryCancelled)), free)
+}
+
+#[test]
+fn a_deadline_that_passes_while_the_claims_look_for_their_rows_lets_them_go() {
+    use stoolap::test_failpoints::an_hour_away;
+    let updated = cancelled_while_the_claims_look(DeadlineSite::StorageUpdate, |table| {
+        let mut set = |_: i64, mut row: stoolap::core::Row| {
+            row.set(1, stoolap::core::Value::Integer(9))?;
+            Ok((row, true))
+        };
+        table.update_by_row_ids_with_deadline(&[1], &mut set, an_hour_away())
+    });
+    let deleted = cancelled_while_the_claims_look(DeadlineSite::StorageDelete, |table| {
+        // In a volume the table held then, one its round will read
+        let found = FoundVersions::new(CommitCut::every(), table.sealed_volume_ids());
+        table.delete_found(&mut vec![1], &found, &mut Vec::new(), an_hour_away())
+    });
+    assert_eq!((updated, deleted), ((true, true), (true, true)));
+}
+
+/// Another transaction's UPDATE of row 1, setting `x` to 5; None when it did
+/// not finish in time
+type Rival = Option<stoolap::core::Result<i64>>;
+
+struct SharedClaim {
+    updated: stoolap::core::Result<i32>,
+    /// The second handle was cancelled
+    cancelled: bool,
+    /// Right after the second handle, and once the UPDATE was done
+    rivals: (Rival, Rival),
+    /// Row 1's `x` once the transaction has committed
+    x: i64,
+}
+
+/// An UPDATE that has claimed sealed row 1 and whose setter, on hot row 100,
+/// updates row 1 through a second handle of its transaction, whose deadline
+/// passes while its claims look for the row. `given_up` when the setter fails
+/// with it
+fn a_claim_shared_with_a_cancelled_handle(given_up: bool) -> SharedClaim {
+    use stoolap::core::{Row, Value};
+    use stoolap::test_failpoints::{
+        after_claim_volumes_taken, after_cold_round_settled, an_hour_away, keep_deadlines,
+        pass_deadline_at_here,
+    };
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    seal_rows(&db, &[(1, 10), (2, 20)]);
+    seal_rows(&db, &[(3, 30)]);
+    db.execute("INSERT INTO t VALUES (100, 0, 0)", ()).unwrap();
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let mut outer = txn.get_table("t").unwrap();
+    let mut inner = txn.get_table("t").unwrap();
+    let rival = || {
+        let db = db.clone();
+        on_thread(move || db.execute("UPDATE t SET x = 5 WHERE id = 1", ()))
+    };
+    let (mut cancelled, mut rival_then) = (false, None);
+    let mut set = |id: i64, mut row: Row| {
+        row.set(1, Value::Integer(9))?;
+        if id != 100 {
+            return Ok((row, true));
+        }
+        let other = db.clone();
+        after_cold_round_settled(move || {
+            assert!(delete_and_compact_away_apart(&other, 3));
+            after_claim_volumes_taken(|| pass_deadline_at_here(DeadlineSite::StorageUpdate));
+        });
+        let mut set = |_: i64, mut row: Row| {
+            row.set(1, Value::Integer(8))?;
+            Ok((row, true))
+        };
+        let updated = inner.update_by_row_ids_with_deadline(&[1], &mut set, an_hour_away());
+        keep_deadlines();
+        cancelled = matches!(updated, Err(Error::QueryCancelled));
+        rival_then = rival();
+        match (given_up, updated) {
+            (true, Err(e)) => Err(e),
+            _ => Ok((row, true)),
+        }
+    };
+    let updated = outer.update_by_row_ids(&[1, 100], &mut set);
+    let rivals = (rival_then, rival());
+    drop((outer, inner));
+    txn.commit().unwrap();
+    SharedClaim {
+        updated,
+        cancelled,
+        rivals,
+        x: count(&db, "SELECT x FROM t WHERE id = 1"),
+    }
+}
+
+fn refused(rival: &Rival) -> bool {
+    rival.as_ref().is_some_and(is_write_conflict)
+}
+
+#[test]
+fn a_claim_two_failed_statements_of_a_transaction_took_goes_with_the_second() {
+    let ran = a_claim_shared_with_a_cancelled_handle(true);
+    let (then, after) = ran.rivals;
+    assert!(ran.cancelled);
+    assert!(matches!(ran.updated, Err(Error::QueryCancelled)));
+    assert!(refused(&then), "{then:?}");
+    assert!(matches!(after, Some(Ok(1))), "{after:?}");
+    assert_eq!(ran.x, 5, "the other transaction's row");
+}
+
+#[test]
+fn a_claim_a_statement_still_needs_stays_when_another_of_its_transaction_fails() {
+    let ran = a_claim_shared_with_a_cancelled_handle(false);
+    let (then, after) = ran.rivals;
+    assert!(ran.cancelled);
+    assert_eq!(ran.updated.ok(), Some(2));
+    assert!(refused(&then), "{then:?}");
+    assert!(refused(&after), "{after:?}");
+    assert_eq!(ran.x, 9, "the row of the statement that went on");
+}
+
+#[test]
+fn a_volume_retired_while_a_round_reads_the_settled_state_is_let_go_outside_the_fence() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    seal_rows(&db, &[(1, 10), (3, 30)]);
+    seal_rows(&db, &[(5, 50)]);
+    db.engine().cold_volumes_for_test("t");
+    db.execute("PRAGMA COMPACT_THRESHOLD = 2", ()).unwrap();
+    let compactor = db.clone();
+    let done = Rc::new(Cell::new(None));
+    let slot = Rc::clone(&done);
+    stoolap::test_failpoints::after_settled_volumes_read(move || {
+        slot.set(on_thread(move || {
+            compactor.engine().compact_for_test().is_ok()
+        }));
+    });
+    let (files, stores) = (volume_file_drops_by_fence(), block_store_drops_by_fence());
+    let deleted = db.execute("DELETE FROM t WHERE v = 30", ()).unwrap();
+    let files = delta(volume_file_drops_by_fence(), files);
+    let stores = delta(block_store_drops_by_fence(), stores);
+    assert_eq!(done.get(), Some(true), "the compaction did not finish");
+    assert_eq!((deleted, db.engine().volume_stats().len()), (1, 1));
+    assert_eq!((files.1, stores.1), (0, 0), "let go under the seal fence");
 }
 
 #[test]

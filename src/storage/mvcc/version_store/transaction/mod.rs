@@ -1192,7 +1192,7 @@ impl TransactionVersionStore {
                     WriteSetEntry {
                         read_version,
                         sealed: false,
-                        shared: false,
+                        claims: 1,
                     },
                 );
             } else if let Some((writer, deadline)) = read {
@@ -1226,7 +1226,7 @@ impl TransactionVersionStore {
                 WriteSetEntry {
                     read_version: None,
                     sealed: false,
-                    shared: false,
+                    claims: 1,
                 },
             );
         }
@@ -1299,7 +1299,7 @@ impl TransactionVersionStore {
                     WriteSetEntry {
                         read_version: Some(original_version),
                         sealed: false,
-                        shared: false,
+                        claims: 1,
                     },
                 );
             }
@@ -1393,7 +1393,7 @@ impl TransactionVersionStore {
                     e.insert(WriteSetEntry {
                         read_version: Some(original),
                         sealed: true,
-                        shared: false,
+                        claims: 1,
                     });
                 }
             }
@@ -1419,7 +1419,7 @@ impl TransactionVersionStore {
                 e.insert(WriteSetEntry {
                     read_version: Some(read),
                     sealed: false,
-                    shared: false,
+                    claims: 1,
                 });
             }
             self.note_key_change(row_id, &rv.data);
@@ -1543,7 +1543,7 @@ impl TransactionVersionStore {
                         WriteSetEntry {
                             read_version,
                             sealed: false,
-                            shared: false,
+                            claims: 1,
                         },
                     );
                 }
@@ -1662,7 +1662,7 @@ impl TransactionVersionStore {
                     WriteSetEntry {
                         read_version: Some(original_version),
                         sealed: false,
-                        shared: false,
+                        claims: 1,
                     },
                 );
             }
@@ -2067,7 +2067,6 @@ impl TransactionVersionStore {
     /// leak because commit() only releases claims found in write_set.
     pub fn track_external_claim(&mut self, row_id: i64) {
         let write_set = self.ensure_write_set();
-        // Only add if not already tracked (idempotent).
         // Use empty read_version since this is a cold-only claim — the actual
         // row data lives in cold storage, not in the hot version store.
         use crate::common::i64_map::Entry;
@@ -2076,16 +2075,16 @@ impl TransactionVersionStore {
                 e.insert(WriteSetEntry {
                     read_version: None,
                     sealed: false,
-                    shared: false,
+                    claims: 1,
                 });
             }
-            Entry::Occupied(mut e) => e.get_mut().shared = true,
+            Entry::Occupied(mut e) => e.get_mut().claims += 1,
         }
     }
 
-    /// Lets go of a claim `track_external_claim` recorded, with its write set
-    /// entry, while no other claim of the transaction met it and no local
-    /// version of the row was written; a row an UPDATE holds keeps its
+    /// Lets go of a claim `track_external_claim` recorded, and with the last
+    /// claim of the transaction on the row of its write set entry, unless a
+    /// local version of the row was written; a row an UPDATE holds keeps its
     /// claim, which its hold lets go
     pub fn release_external_claim(&mut self, row_id: i64) {
         if self.local_rows().contains(row_id) {
@@ -2095,11 +2094,16 @@ impl TransactionVersionStore {
         let Some(write_set) = self.write_set.as_mut() else {
             return;
         };
-        if write_set.get(row_id).is_some_and(|e| !e.shared) {
-            write_set.remove(row_id);
-            if !held {
-                self.parent_store.release_row_claim(row_id, self.txn_id);
-            }
+        let Some(entry) = write_set.get_mut(row_id) else {
+            return;
+        };
+        entry.claims -= 1;
+        if entry.claims > 0 {
+            return;
+        }
+        write_set.remove(row_id);
+        if !held {
+            self.parent_store.release_row_claim(row_id, self.txn_id);
         }
     }
 
