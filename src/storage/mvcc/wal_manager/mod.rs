@@ -110,7 +110,7 @@ pub struct WALManager {
     last_checkpoint: AtomicU64,
     /// Sync mode
     sync_mode: SyncMode,
-    /// Running flag
+    /// Open for appends until close takes the buffer for its final drain.
     running: AtomicBool,
     /// Set after a WAL write failure; all further appends/flushes fail.
     /// See flush_and_maybe_sync for why retrying is never safe.
@@ -376,9 +376,11 @@ impl WALManager {
 
     /// Close the WAL manager
     pub fn close(&self) -> Result<()> {
-        // Check if already closed
         if !self.running.load(Ordering::Acquire) {
-            return Ok(()); // Already closed
+            // Appends stop before the final sync. Wait for the closer to
+            // finish if it still owns the file lock.
+            drop(self.wal_file.lock());
+            return Ok(());
         }
 
         #[cfg(any(test, feature = "test-failpoints"))]
