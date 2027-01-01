@@ -187,12 +187,19 @@ impl MVCCEngine {
 
     /// Evict idle volume data to save memory. Volumes not accessed since the
     /// last epoch transition: hot → warm (drop decompressed) → cold (drop compressed).
+    /// One pass runs at a time, so their numbers reach every table in order;
+    /// one asked for while another runs is left out.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn evict_idle_volumes(&self) {
-        let epoch = self.eviction_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let Some(mut epoch) = self.eviction_epoch.try_lock() else {
+            return;
+        };
+        *epoch += 1;
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::storage::failpoints::volume::eviction_pass_numbered();
         let mgrs = self.segment_managers.read();
         for mgr in mgrs.values() {
-            mgr.evict_idle_volumes(epoch, false);
+            mgr.evict_idle_volumes(*epoch, false);
         }
     }
 }

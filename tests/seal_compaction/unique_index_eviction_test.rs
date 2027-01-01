@@ -156,6 +156,30 @@ fn an_older_pass_does_not_backdate_a_newly_warmed_volume() {
 
 #[cfg(feature = "test-failpoints")]
 #[test]
+fn a_volume_read_after_a_pass_warmed_it_is_not_replaced() {
+    use std::sync::atomic::Ordering;
+
+    let manager = manager_with_indexes(1, true);
+    manager.evict_idle_volumes(1, false);
+    let volume = Arc::clone(&manager.segments_raw()[&1].volume);
+    let read = Arc::clone(&volume);
+    let (ran, hook_ran) = std::sync::mpsc::channel();
+    stoolap::test_failpoints::before_warm_publication(move || {
+        read.mark_accessed();
+        ran.send(()).unwrap();
+    });
+    manager.evict_idle_volumes(4, false);
+    hook_ran.try_recv().expect("pass 4 warmed the volume");
+    let current = Arc::clone(&manager.segments_raw()[&1].volume);
+    assert!(
+        Arc::ptr_eq(&volume, &current),
+        "pass 4 replaced a volume read since it picked it"
+    );
+    assert_eq!(current.last_access_epoch.load(Ordering::Relaxed), u64::MAX);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
 fn a_release_after_a_read_took_the_index_keeps_it() {
     use stoolap::storage::volume::writer::UniqueCandidates;
     let manager = manager_with_indexes(1, false);

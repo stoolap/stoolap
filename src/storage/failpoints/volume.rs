@@ -1892,6 +1892,31 @@ pub(crate) fn block_decoded() {
 }
 
 thread_local! {
+    static EVICTION_PASS_HOOK: HookSlot = RefCell::new(None);
+    static VOLUMES_WARMED_HOOK: HookSlot = RefCell::new(None);
+}
+
+/// Run once on this thread when its engine's next eviction pass has taken
+/// its number and not yet reached a table
+pub fn after_eviction_pass_numbered(hook: impl FnOnce() + 'static) {
+    EVICTION_PASS_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn eviction_pass_numbered() {
+    run_hook(&EVICTION_PASS_HOOK);
+}
+
+/// Run once on this thread when its next eviction pass has built the warm
+/// forms of the volumes it picked and not yet published them
+pub fn before_warm_publication(hook: impl FnOnce() + 'static) {
+    VOLUMES_WARMED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn volumes_warmed() {
+    run_hook(&VOLUMES_WARMED_HOOK);
+}
+
+thread_local! {
     static UNIQUE_INDEX_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
@@ -2190,6 +2215,8 @@ pub(super) fn reset() {
     VOLUME_FILE_READS.with(|n| n.set(0));
     SEGMENT_MAP_CLONES.with(|n| n.set(0));
     COLD_MAP_CAPTURED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    EVICTION_PASS_HOOK.with(|slot| *slot.borrow_mut() = None);
+    VOLUMES_WARMED_HOOK.with(|slot| *slot.borrow_mut() = None);
     UNIQUE_INDEX_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     STATEMENT_CAPTURED_HOOK.with(|slot| *slot.borrow_mut() = None);
     ESTIMATE_COLD_VIEW_HOOK.with(|slot| *slot.borrow_mut() = None);
