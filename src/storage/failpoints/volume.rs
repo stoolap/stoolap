@@ -1523,7 +1523,9 @@ pub(crate) fn cold_round_settled() {
 
 thread_local! {
     static COLD_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static MAPS_KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static KEPT_AT_FENCE_ENDS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+    static KEPT_MAPS_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static KEPT_MAPS_LET_GO_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static BLOCK_FILE_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     static VOLUME_FILE_READS_BY_DEPTH: std::cell::Cell<(usize, usize)> =
@@ -1541,13 +1543,24 @@ pub fn under_seal_fence() -> bool {
     crate::storage::held::under_fence()
 }
 
-/// Segment maps this thread took under a seal fence and kept for its end
-pub fn maps_kept() -> usize {
-    MAPS_KEPT.with(std::cell::Cell::get)
+/// What this thread kept until its outermost seal fences ended: (segment maps,
+/// files and volumes without one kept apart from a map)
+pub fn kept_at_fence_ends() -> (usize, usize) {
+    KEPT_AT_FENCE_ENDS.with(std::cell::Cell::get)
 }
 
-pub(crate) fn map_kept() {
-    MAPS_KEPT.with(|n| n.set(n.get() + 1));
+pub(crate) fn kept_until_fence_end(maps: usize, files: usize) {
+    KEPT_AT_FENCE_ENDS.with(|n| n.set((n.get().0 + maps, n.get().1 + files)));
+}
+
+/// Times this thread walked a segment map for files it does not keep yet
+#[cfg(test)]
+pub(crate) fn kept_maps_compared() -> usize {
+    KEPT_MAPS_COMPARED.with(std::cell::Cell::get)
+}
+
+pub(crate) fn kept_map_compared() {
+    KEPT_MAPS_COMPARED.with(|n| n.set(n.get() + 1));
 }
 
 /// Run once on this thread when it next lets go of the segment maps it kept

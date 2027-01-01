@@ -23,14 +23,14 @@ use std::rc::Rc;
 use stoolap::core::{Error, Result, Row, Value};
 use stoolap::storage::traits::{Engine, Table};
 use stoolap::test_failpoints::{
-    after_cold_volumes_taken, after_insert_cold_snapshot, maps_kept, under_seal_fence,
-    volume_file_drops_by_fence, FailpointGuard,
+    after_cold_volumes_taken, after_insert_cold_snapshot, kept_at_fence_ends, under_seal_fence,
+    volume_file_drops_by_fence, volume_file_reads_by_fence, FailpointGuard,
 };
 use stoolap::Database;
 
 use super::delete_cold_rounds_test::{
     compact_twice_after_the_round, delete_and_compact_away_apart, delta, open,
-    seal_for_two_compactions,
+    seal_for_two_compactions, seal_rows,
 };
 
 /// What an UPDATE of a hot row of `outer` answered whose setter runs `inner`
@@ -173,6 +173,69 @@ fn a_truncate_lets_its_volumes_go_outside_its_fence() {
     assert_eq!(files, (3, 0));
 }
 
+/// A table `t` of `volumes` volumes of one row each, and a hot row 100 of `u`
+fn one_row_volumes(dir: &std::path::Path, volumes: i64) -> Database {
+    let db = open(dir);
+    for id in 1..=volumes {
+        seal_rows(&db, &[(id, id)]);
+    }
+    db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, x INTEGER)", ())
+        .unwrap();
+    db.execute("INSERT INTO u VALUES (100, 0)", ()).unwrap();
+    db
+}
+
+/// Runs `inner` in the setter of an UPDATE of `u`, under its fence
+fn nested(db: &Database, mut inner: impl FnMut() -> Result<()>) {
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let mut u = txn.get_table("u").unwrap();
+    let mut set = |_: i64, row: Row| {
+        assert!(under_seal_fence());
+        inner()?;
+        with_x(row, 9)
+    };
+    assert_eq!(u.update_by_row_ids(&[100], &mut set).unwrap(), 1);
+    drop(u);
+    txn.rollback().unwrap();
+}
+
+#[test]
+fn cold_volumes_loaded_under_a_fence_keep_no_map_each() {
+    let statements = [
+        "ALTER TABLE t ADD COLUMN z INTEGER DEFAULT 1 CHECK (z > 0)",
+        "SELECT v FROM t LIMIT 100",
+        "UPDATE t SET x = 1 WHERE v > 0",
+        "DELETE FROM t WHERE v > 0",
+    ];
+    let mut found = Vec::new();
+    for sql in statements {
+        for volumes in [3, 12] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = one_row_volumes(dir.path(), volumes);
+            let all = volumes as usize;
+            assert_eq!(db.engine().cold_volumes_for_test("t"), (all, all));
+            let (kept, read) = (kept_at_fence_ends(), volume_file_reads_by_fence());
+            match &sql[..6] {
+                "SELECT" => nested(&db, || {
+                    assert_eq!(db.query(sql, ())?.count(), all);
+                    Ok(())
+                }),
+                "UPDATE" | "DELETE" => nested(&db, || {
+                    assert_eq!(db.execute(sql, ())?, volumes);
+                    Ok(())
+                }),
+                _ => drop(db.execute(sql, ()).unwrap()),
+            }
+            let read = delta(volume_file_reads_by_fence(), read);
+            assert_eq!(read, (0, all), "{sql}");
+            let (maps, files) = delta(kept_at_fence_ends(), kept);
+            found.push((sql, volumes, maps, files));
+        }
+    }
+    let few = |&(_, _, maps, files): &(_, _, usize, usize)| (1..=2).contains(&maps) && files == 0;
+    assert!(found.iter().all(few), "{found:#?}");
+}
+
 #[test]
 fn a_statement_that_is_not_nested_keeps_no_segment_map() {
     let dir = tempfile::tempdir().unwrap();
@@ -190,11 +253,11 @@ fn a_statement_that_is_not_nested_keeps_no_segment_map() {
         "SELECT SUM(v) FROM t WHERE v > 20",
     ];
     for sql in statements {
-        let kept = maps_kept();
+        let kept = kept_at_fence_ends();
         match sql.starts_with("SELECT") {
             true => assert_eq!(db.query(sql, ()).unwrap().count(), 1, "{sql}"),
             false => assert!(db.execute(sql, ()).unwrap() > 0, "{sql}"),
         }
-        assert_eq!(maps_kept() - kept, 0, "{sql}");
+        assert_eq!(kept_at_fence_ends(), kept, "{sql}");
     }
 }

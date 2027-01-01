@@ -886,13 +886,16 @@ fn a_map_taken_under_a_fence_goes_once_after_the_outermost_is_let_go() {
     for _ in 0..2 {
         let held = outer.acquire_seal_read();
         let nested = inner.acquire_seal_read();
-        // More than are kept inline, each taken twice
+        // More than are kept whole, each taken twice
         let taken = [(); 7].map(|()| {
+            let segment = segment_holding(&[1], None);
+            let volume = Arc::downgrade(&segment.volume);
+            *inner.segments.write() = Arc::new([(1, segment)].into_iter().collect());
             drop(inner.segments_raw());
-            let map = Arc::downgrade(&inner.segments_raw());
-            *inner.segments.write() = Arc::new(KeyMap::default());
-            map
+            drop(inner.segments_raw());
+            volume
         });
+        *inner.segments.write() = Arc::new(KeyMap::default());
         let holders = || taken.each_ref().map(std::sync::Weak::strong_count);
         drop(nested);
         assert_eq!(holders(), [1; 7], "the outer fence is still held");
@@ -903,6 +906,89 @@ fn a_map_taken_under_a_fence_goes_once_after_the_outermost_is_let_go() {
         assert!(free.get(), "a map went before the fence was free");
         assert_eq!(holders(), [0; 7]);
     }
+}
+
+#[test]
+fn a_map_under_a_fence_is_kept_for_its_new_files_and_whole_only_the_first_few() {
+    use super::super::side_index::{Domain, KeyKind, SideTarget};
+    use super::super::writer::VolumeFile;
+    use crate::storage::failpoints::volume::{kept_at_fence_ends, kept_maps_compared};
+    let _serial = secondary::tests::SERIAL.lock();
+    let dir = tempfile::tempdir().unwrap();
+    let target = SideTarget {
+        identity: 1,
+        kind: KeyKind::OrderedI64,
+        components: smallvec::smallvec![(0, Domain::Integer)],
+    };
+    let path = dir.path().join("vol_1.vol");
+    let side = || {
+        secondary::build_side_for(&volume_of(&[1]), &path, 1, std::slice::from_ref(&target))
+            .unwrap()
+            .unwrap()
+    };
+    let (x, y, z) = (side(), side(), side());
+    let file = |name: &str| VolumeFile::shared(&dir.path().join(name));
+    let (a, b, c, d) = (file("a"), file("b"), file("c"), file("d"));
+    // Every segment is another form of its volume
+    let on = |file: &Arc<VolumeFile>, side: Option<&Arc<secondary::IndexFile>>| ColdSegment {
+        file: Some(Arc::clone(file)),
+        side: side.map(Arc::clone),
+        ..segment_holding(&[1], None)
+    };
+    let steps = [
+        ("the first", vec![(1, on(&a, None)), (2, on(&b, None))], 1),
+        ("reloaded", vec![(1, on(&a, None)), (2, on(&b, None))], 0),
+        ("again", vec![(1, on(&a, None)), (2, on(&b, None))], 0),
+        ("one removed", vec![(1, on(&a, None))], 0),
+        ("another file", vec![(1, on(&c, None))], 1),
+        ("a side attached", vec![(1, on(&a, Some(&x)))], 1),
+        ("reloaded with it", vec![(1, on(&a, Some(&x)))], 0),
+        ("another side", vec![(1, on(&a, Some(&y)))], 1),
+        ("a fifth with a file", vec![(1, on(&d, Some(&x)))], 0),
+        ("a side with it", vec![(1, on(&d, Some(&z)))], 0),
+        ("no file", vec![(1, segment_holding(&[1], None))], 0),
+        ("the side again", vec![(1, on(&d, Some(&z)))], 0),
+    ];
+    let (_, no_file, _) = steps.iter().find(|step| step.0 == "no file").unwrap();
+    let volume = Arc::downgrade(&no_file[0].1.volume);
+    let mgr = SegmentManager::new("t", None);
+    let fence = mgr.acquire_seal_read();
+    let mut maps = Vec::new();
+    for (step, segments, whole) in steps {
+        *mgr.segments.write() = Arc::new(segments.into_iter().collect());
+        let compared = kept_maps_compared();
+        for _ in 0..4 {
+            drop(mgr.segments_raw());
+        }
+        assert_eq!(kept_maps_compared() - compared, 1, "{step}: walked once");
+        maps.push((step, whole, Arc::downgrade(&*mgr.segments.read())));
+    }
+    *mgr.segments.write() = Arc::new(KeyMap::default());
+    for (step, whole, map) in &maps {
+        assert_eq!(map.strong_count(), *whole, "{step}");
+    }
+    let files = [a, b, c, d].map(|file| Arc::downgrade(&file));
+    let sides = [x, y, z].map(|side| Arc::downgrade(&side));
+    let holders = || {
+        let files = files.iter().map(std::sync::Weak::strong_count);
+        let sides = sides.iter().map(std::sync::Weak::strong_count);
+        files.chain(sides).chain([volume.strong_count()])
+    };
+    assert!(
+        holders().all(|n| n > 0),
+        "{:?}",
+        holders().collect::<Vec<_>>()
+    );
+    let before = kept_at_fence_ends();
+    drop(fence);
+    let kept = kept_at_fence_ends();
+    assert_eq!((kept.0 - before.0, kept.1 - before.1), (4, 3));
+    assert!(maps.iter().all(|(_, _, map)| map.strong_count() == 0));
+    assert!(
+        holders().all(|n| n == 0),
+        "{:?}",
+        holders().collect::<Vec<_>>()
+    );
 }
 
 #[test]

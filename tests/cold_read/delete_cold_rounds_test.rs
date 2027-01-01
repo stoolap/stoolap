@@ -53,7 +53,7 @@ fn open_with(dir: &Path, clause: &str) -> Database {
 }
 
 /// Commits `rows` as `(id, 0, v)` and seals them into one volume
-fn seal_rows(db: &Database, rows: &[(i64, i64)]) {
+pub(super) fn seal_rows(db: &Database, rows: &[(i64, i64)]) {
     let values: Vec<String> = rows
         .iter()
         .map(|(id, v)| format!("({id}, 0, {v})"))
