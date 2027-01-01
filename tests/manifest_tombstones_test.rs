@@ -104,7 +104,7 @@ fn tombstones_read_back_at_open_are_held_once() {
     {
         let mgr = SegmentManager::new("t", Some(dir.path().to_path_buf()));
         mgr.add_tombstones(&ids, 1);
-        mgr.persist_manifest_only().unwrap();
+        mgr.persist_manifest_only(None).unwrap();
     }
     let map = map_alone(&ids);
 
@@ -129,7 +129,7 @@ fn a_new_stamp_is_written_and_read_back() {
     let mgr = SegmentManager::new("t", Some(dir.path().to_path_buf()));
     mgr.add_tombstones(&[1, 2, 3], 1);
     mgr.add_tombstones(&[2], 5);
-    mgr.persist_manifest_only().unwrap();
+    mgr.persist_manifest_only(None).unwrap();
     assert_eq!(reopened(dir.path()), vec![(1, 1), (2, 5), (3, 1)]);
 }
 
@@ -144,7 +144,7 @@ fn cleanup_by_an_old_snapshot_keeps_a_newer_stamp_on_disk() {
         .collect();
     mgr.add_tombstones(&[2], 7);
     mgr.remove_applied_tombstones(&applied);
-    mgr.persist_manifest_only().unwrap();
+    mgr.persist_manifest_only(None).unwrap();
     assert_eq!(reopened(dir.path()), vec![(2, 7)]);
 }
 
@@ -153,9 +153,9 @@ fn cleared_tombstones_stay_cleared_after_a_persist() {
     let dir = tempfile::tempdir().unwrap();
     let mgr = SegmentManager::new("t", Some(dir.path().to_path_buf()));
     mgr.add_tombstones(&[1, 2, 3], 1);
-    mgr.persist_manifest_only().unwrap();
+    mgr.persist_manifest_only(None).unwrap();
     mgr.clear();
-    mgr.persist_manifest_only().unwrap();
+    mgr.persist_manifest_only(None).unwrap();
     assert_eq!(reopened(dir.path()), vec![]);
 }
 
@@ -227,7 +227,7 @@ fn an_older_persist_never_lands_after_a_newer_one() {
                 reached_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
             });
-            mgr.persist_manifest_only().unwrap();
+            mgr.persist_manifest_only(None).unwrap();
         })
     };
     reached_rx.recv().unwrap();
@@ -237,7 +237,7 @@ fn an_older_persist_never_lands_after_a_newer_one() {
     let newer = {
         let mgr = Arc::clone(&mgr);
         std::thread::spawn(move || {
-            mgr.persist_manifest_only().unwrap();
+            mgr.persist_manifest_only(None).unwrap();
             done_tx.send(()).unwrap();
         })
     };

@@ -853,7 +853,7 @@ impl MVCCEngine {
         // Clear in-memory segment state
         if let Some(mgr) = &mgr {
             mgr.clear();
-            mgr.persist()?;
+            mgr.persist(self.persistence.as_ref().as_ref())?;
         }
         // A read still running may have made an empty one under the name
         self.segment_managers.write().remove(&table_name);

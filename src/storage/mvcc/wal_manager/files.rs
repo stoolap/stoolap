@@ -462,6 +462,23 @@ impl WALManager {
         Self::sync_directory(dir)
     }
 
+    /// Makes the log file at `path` durable, ordered before later syncs,
+    /// through a handle opened to write, as Windows asks for a sync
+    pub(super) fn sync_replayed(path: &Path) -> Result<()> {
+        let sync_error =
+            |e: io::Error| Error::internal(format!("failed to sync WAL file {:?}: {}", path, e));
+        let file = OpenOptions::new()
+            .append(true)
+            .open(path)
+            .map_err(sync_error)?;
+        #[cfg(any(test, feature = "test-failpoints"))]
+        let length = crate::storage::failpoints::persistence::length_to_sync(Some(&file));
+        crate::storage::volume::io::sync_ordered(&file).map_err(sync_error)?;
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::storage::failpoints::persistence::file_synced(path.to_path_buf(), length);
+        Ok(())
+    }
+
     /// Make a directory's entries durable, ordered before later syncs.
     pub(super) fn sync_directory(dir: &Path) -> Result<()> {
         #[cfg(any(test, feature = "test-failpoints"))]

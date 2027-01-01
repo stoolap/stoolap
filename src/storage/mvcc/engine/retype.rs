@@ -216,7 +216,7 @@ pub(super) fn change_column_type(shared: &Shared<'_>, change: &ColumnTypeChange<
         name.as_ref(),
     )?;
     if let Some(mgr) = &mgr {
-        if let Err(error) = cold.publish(mgr, &next) {
+        if let Err(error) = cold.publish(mgr, &next, shared.persistence.as_ref()) {
             closed.keep_closed();
             return Err(Error::internal(format!(
                 "the change of column '{}' of table '{}' is durable but could not complete: {error}; \
@@ -281,7 +281,7 @@ pub(super) fn repair_retyped_volumes(shared: &Shared<'_>, table: &str) -> Result
             )));
         }
     }
-    cold.publish(&mgr, &schema)
+    cold.publish(&mgr, &schema, shared.persistence.as_ref())
 }
 
 /// Refuses `table` when a live row gives a TIMESTAMP column a time an older
@@ -704,7 +704,12 @@ impl ColdCast {
     /// Each output takes its source's place in the segment order, the
     /// manifest is written, and the sources go once their last holder lets
     /// go
-    fn publish(self, mgr: &SegmentManager, schema: &Schema) -> Result<()> {
+    fn publish(
+        self,
+        mgr: &SegmentManager,
+        schema: &Schema,
+        log: Option<&PersistenceManager>,
+    ) -> Result<()> {
         if self.rewrites.is_empty() {
             return mgr.invalidate_mappings(schema);
         }
@@ -719,7 +724,7 @@ impl ColdCast {
             retired.push((rewrite.source, rewrite.source_volume, rewrite.path));
         }
         mgr.invalidate_mappings(schema)?;
-        mgr.persist_manifest_only()?;
+        mgr.persist_manifest_only(log)?;
         #[cfg(feature = "test-failpoints")]
         crate::storage::failpoints::volume::retype_manifest_written();
         for (source, volume, output) in retired {

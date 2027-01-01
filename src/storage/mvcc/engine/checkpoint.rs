@@ -170,7 +170,7 @@ impl MVCCEngine {
                 if checkpoint_lsn > 0 {
                     mgr.manifest_mut().checkpoint_lsn = checkpoint_lsn;
                 }
-                if let Err(e) = mgr.persist_manifest_only() {
+                if let Err(e) = mgr.persist_manifest_only(Some(pm)) {
                     eprintln!(
                         "Warning: Failed to persist manifest for {}: {}",
                         mgr.table_name(),
@@ -451,7 +451,7 @@ impl MVCCEngine {
         older.sort();
         for name in &older {
             self.get_or_create_segment_manager(name)
-                .take_id(crate::storage::volume::manifest::TableId::generate())?;
+                .take_id(crate::storage::volume::manifest::TableId::generate(), pm)?;
         }
         Ok(!older.is_empty())
     }

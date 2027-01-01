@@ -96,7 +96,8 @@ pub(super) fn pin_column_names(
         let failed = Error::internal("failpoint: manifest write failed");
         return Err(PinFailure::Unsettled(failed));
     }
-    mgr.persist_manifest_only().map_err(PinFailure::Unsettled)?;
+    mgr.persist_manifest_only(shared.persistence.as_ref())
+        .map_err(PinFailure::Unsettled)?;
     #[cfg(feature = "test-failpoints")]
     crate::storage::failpoints::mvcc::pin_manifest_written();
     for (source, volume, output) in retired {

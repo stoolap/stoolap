@@ -512,6 +512,17 @@ impl WALManager {
         )
     }
 
+    /// Makes durable every commit whose effect the caller has read from
+    /// memory. Full mode synced each before it took effect; the others write
+    /// and sync what was appended so far, unless a sync already covered it
+    pub(crate) fn sync_seen_commits(&self) -> Result<()> {
+        let last = self.current_lsn.load(Ordering::Acquire);
+        if self.sync_mode == SyncMode::Full || last <= self.synced_lsn.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.flush_and_maybe_sync(last, Need::Synced, true, None)
+    }
+
     /// Flush buffer to disk without syncing
     pub fn flush(&self) -> Result<()> {
         if !self.running.load(Ordering::Acquire) {

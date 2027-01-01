@@ -40,6 +40,8 @@ mod failpoint_io_test;
 mod file_lock_integration_test;
 mod index_replay_test;
 mod leap_second_fixture_test;
+#[cfg(feature = "test-failpoints")]
+mod manifest_after_log_test;
 mod migration_v037_test;
 mod new_table_index_replay_test;
 mod open_session_test;

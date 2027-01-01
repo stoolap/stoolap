@@ -1418,7 +1418,7 @@ fn late_compaction_failure_removes_output_and_preserves_original_volumes() {
     // Two rows of the volume that splits are deleted: the failed cycles
     // must keep their tombstones, the successful one applies them
     manager.add_tombstones(&[5, 7], 1);
-    manager.persist().unwrap();
+    manager.persist(None).unwrap();
     let original_files = volume_files(&table_dir);
     let manifest_path = table_dir.join("manifest.bin");
     let engine = MVCCEngine::new(maintenance_config(dir.path()));

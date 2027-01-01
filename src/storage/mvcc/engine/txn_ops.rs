@@ -527,7 +527,7 @@ impl EngineOperations {
         // Clear in-memory segment state (prevents phantom rows on re-create)
         if let Some(mgr) = &mgr {
             mgr.clear();
-            mgr.persist()?;
+            mgr.persist(self.persistence().as_ref())?;
         }
         // A read still running may have made an empty one under the name
         self.segment_managers.write().remove(&table_name_lower);

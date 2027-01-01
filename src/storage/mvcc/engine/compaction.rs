@@ -643,7 +643,7 @@ impl MVCCEngine {
                 // Written out under the DDL guard, so the manifest never shows a
                 // statement halfway: its schema change, its log record and its
                 // manifest record go out together or not at all
-                if let Err(e) = mgr.persist_manifest_only() {
+                if let Err(e) = mgr.persist_manifest_only(self.persistence.as_ref().as_ref()) {
                     eprintln!(
                         "Warning: Failed to persist manifest after compaction for {}: {}",
                         table_name, e
@@ -1087,7 +1087,7 @@ impl MVCCEngine {
             // Written out under the DDL guard, so the manifest never shows a
             // statement halfway: its schema change, its log record and its
             // manifest record go out together or not at all
-            if let Err(e) = mgr.persist_manifest_only() {
+            if let Err(e) = mgr.persist_manifest_only(self.persistence.as_ref().as_ref()) {
                 eprintln!(
                     "Warning: Failed to persist manifest after compaction for {}: {}",
                     table_name, e
