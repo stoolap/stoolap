@@ -34,7 +34,7 @@ fn a_publish_keeps_what_an_earlier_claim_left_in_an_entry() {
     ));
     let row = |id: i64, v: i64| Row::from(vec![Value::from(id), Value::from(v)]);
     let mut txn = TransactionVersionStore::new(Arc::clone(&store), 5);
-    // Each row claimed twice, so its entry is shared
+    // Each row claimed twice, and its entry counts both
     for id in [1, 2] {
         txn.track_external_claim(id);
         txn.track_external_claim(id);
@@ -52,9 +52,9 @@ fn a_publish_keeps_what_an_earlier_claim_left_in_an_entry() {
     let ws = txn.write_set.as_ref().unwrap();
     let sealed = ws.get(1).unwrap();
     assert_eq!(
-        (sealed.shared, sealed.sealed),
-        (true, true),
-        "the sealed row's entry lost its sharing"
+        (sealed.claims, sealed.sealed),
+        (2, true),
+        "the sealed row's entry lost a claim"
     );
     assert_eq!(
         sealed.read_version.as_ref().map(|version| &version.data),
@@ -63,8 +63,8 @@ fn a_publish_keeps_what_an_earlier_claim_left_in_an_entry() {
     );
     let hot = ws.get(2).unwrap();
     assert_eq!(
-        (hot.shared, hot.sealed),
-        (true, false),
+        (hot.claims, hot.sealed),
+        (2, false),
         "the hot row's entry was replaced"
     );
     assert!(

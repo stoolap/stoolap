@@ -289,13 +289,14 @@ impl SegmentManager {
     /// others do not, so only the older segments' rows are masked
     pub fn prepare_registration(&self, volumes: &[Arc<FrozenVolume>]) -> PreparedRegistration {
         let (order, segments) = {
+            let room = MapRoom::make();
             let manifest = self.manifest.read();
             let order: Vec<(u64, i64, i64)> = manifest
                 .segments
                 .iter()
                 .map(|m| (m.segment_id, m.min_row_id, m.max_row_id))
                 .collect();
-            (order, Arc::clone(&*self.segments.read()))
+            (order, self.map(room))
         };
         let changes = visibility_changes(order.iter().copied(), &segments, volumes);
         PreparedRegistration {
@@ -477,6 +478,8 @@ impl SegmentManager {
 
     /// Remove all segments and tombstones (for DROP TABLE / TRUNCATE).
     pub fn clear(&self) {
+        // The volumes go after the locks, and a TRUNCATE's after its fence
+        let _cleared = self.map(MapRoom::make());
         let _destruction = self.begin_destruction();
         {
             // The tombstones go while the manifest is held, so a persist
@@ -703,12 +706,13 @@ impl SegmentManager {
         owners: &[Owners],
     ) -> PreparedPublication {
         let (snapshot, order, mut bounds, mut map) = {
+            let room = MapRoom::make();
             let manifest = self.manifest.read();
-            let segments = self.segments.read();
+            let segments = self.map(room);
             let order: Vec<u64> = manifest.segments.iter().map(|m| m.segment_id).collect();
             let bounds = segment_bounds(&manifest.segments);
             let born = newest_birth(&segments, old_segment_ids);
-            let mut map = (**segments).clone();
+            let mut map = (*segments).clone();
             for &id in old_segment_ids {
                 map.remove(&id);
             }
@@ -727,7 +731,7 @@ impl SegmentManager {
                     },
                 );
             }
-            (Arc::clone(&*segments), order, bounds, map)
+            (segments, order, bounds, map)
         };
         let new_order = published_order(&order, new_volumes, old_segment_ids);
         let outputs: Vec<u64> = new_volumes.iter().map(|(id, _, _)| *id).collect();

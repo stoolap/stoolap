@@ -539,13 +539,14 @@ impl SegmentManager {
         // Metadata-only check (binary search on row_ids). Does not access
         // column data, so no mark_accessed — should not pin volumes.
         let (seg_ids, segments) = {
+            let room = MapRoom::make();
             let manifest = self.manifest.read();
             let seg_ids: Vec<(u64, i64, i64)> = manifest
                 .segments
                 .iter()
                 .map(|m| (m.segment_id, m.min_row_id, m.max_row_id))
                 .collect();
-            let segments = Arc::clone(&*self.segments.read());
+            let segments = self.map(room);
             (seg_ids, segments)
         };
         for (seg_id, min_id, max_id) in &seg_ids {
@@ -587,8 +588,9 @@ impl SegmentManager {
             // Searched while the volumes are walked, so none is listed. One
             // that has yet to find its ids' order may read its file for it,
             // which is not done under the lock
+            let room = MapRoom::make();
             let manifest = self.manifest.read();
-            let segments = Arc::clone(&*self.segments.read());
+            let segments = self.map(room);
             let (mut copy, mut ordered) = (None, true);
             for volume in manifest.segments.iter().rev() {
                 if row_id < volume.min_row_id || row_id > volume.max_row_id {
@@ -619,6 +621,7 @@ impl SegmentManager {
         let mut few = [(0, 0, 0); 16];
         let mut many = Vec::new();
         let (seg_ids, segments): (&[(u64, i64, i64)], _) = loop {
+            let room = MapRoom::make();
             let manifest = self.manifest.read();
             let oldest_first = manifest.segments.iter();
             let listed = oldest_first.map(|m| (m.segment_id, m.min_row_id, m.max_row_id));
@@ -627,11 +630,11 @@ impl SegmentManager {
                 for (slot, volume) in few.iter_mut().zip(listed) {
                     *slot = volume;
                 }
-                break (few, Arc::clone(&*self.segments.read()));
+                break (few, self.map(room));
             }
             if count <= many.capacity() {
                 many.extend(listed);
-                break (&many, Arc::clone(&*self.segments.read()));
+                break (&many, self.map(room));
             }
             drop(manifest);
             many.reserve_exact(count);
@@ -707,6 +710,7 @@ impl SegmentManager {
     ) -> crate::core::Result<Option<crate::core::Row>> {
         self.ensure_columns();
         let (seg_ids, segments) = {
+            let room = MapRoom::make();
             let manifest = self.manifest.read();
             let seg_ids: Vec<u64> = manifest
                 .segments
@@ -714,7 +718,7 @@ impl SegmentManager {
                 .rev()
                 .map(|m| m.segment_id)
                 .collect();
-            let segments = Arc::clone(&*self.segments.read());
+            let segments = self.map(room);
             (seg_ids, segments)
         };
         for seg_id in &seg_ids {
@@ -744,13 +748,14 @@ impl SegmentManager {
     /// Uses binary search on the volume's row_ids for O(log n) per segment.
     pub fn is_row_id_in_volume(&self, row_id: i64) -> Result<bool> {
         let (seg_ids, segments) = {
+            let room = MapRoom::make();
             let manifest = self.manifest.read();
             let seg_ids: Vec<(u64, i64, i64)> = manifest
                 .segments
                 .iter()
                 .map(|m| (m.segment_id, m.min_row_id, m.max_row_id))
                 .collect();
-            let segments = Arc::clone(&*self.segments.read());
+            let segments = self.map(room);
             (seg_ids, segments)
         };
         for (seg_id, min_id, max_id) in &seg_ids {

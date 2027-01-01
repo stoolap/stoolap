@@ -39,6 +39,8 @@ pub(super) struct RoundSeen<'r> {
     tombstones: Option<&'r TombstoneSet>,
     /// The volumes the round read
     segments: Option<&'r Arc<KeyMap<u64, super::manifest::ColdSegment>>>,
+    /// What the claims' look for their rows in the volumes is charged to
+    by: (Deadline, DeadlineSite),
 }
 
 /// What the cold half of an UPDATE prepared, held with the seal fence
@@ -150,10 +152,26 @@ impl SegmentedTable {
     }
 
     /// The generation and the volumes of a settled state, read together
-    /// under the fence
+    /// under the fence, which is let go while room for the volumes is made
     fn settled_state(mgr: &super::manifest::SegmentManager) -> (u64, smallvec::SmallVec<[u64; 4]>) {
-        let _fence = mgr.acquire_seal_read();
-        (mgr.seal_generation(), mgr.cold_snapshot().seg_ids)
+        let mut volumes = smallvec::SmallVec::new();
+        loop {
+            let fence = mgr.acquire_seal_read();
+            #[cfg(feature = "test-failpoints")]
+            let section = crate::storage::failpoints::volume::RecheckFenceSection::enter();
+            // The ids alone: a volume held here could be let go under the fence
+            let listed = mgr.list_segment_ids(&mut volumes);
+            #[cfg(any(test, feature = "test-failpoints"))]
+            crate::storage::failpoints::volume::settled_volumes_read();
+            let generation = mgr.seal_generation();
+            #[cfg(feature = "test-failpoints")]
+            drop(section);
+            drop(fence);
+            match listed {
+                Ok(()) => return (generation, volumes),
+                Err(registered) => volumes.reserve_exact(registered),
+            }
+        }
     }
 
     /// Refuses an insert through a handle whose schema the volumes moved past,
@@ -475,11 +493,12 @@ impl SegmentedTable {
 
     /// What a round that stood read: its volumes, and the committed
     /// tombstones when this handle reads them with no snapshot filter and
-    /// its cut counted every one
+    /// its cut counted every one; the claims' look is charged to `by`
     pub(super) fn round_seen<'h>(
         &self,
         held: &'h HeldRound<'_>,
         quiet: Option<u64>,
+        by: (Deadline, DeadlineSite),
     ) -> RoundSeen<'h> {
         let snap = held.snap.as_ref();
         let unfiltered = self.snapshot.is_none() && held.whole;
@@ -487,6 +506,7 @@ impl SegmentedTable {
             quiet,
             tombstones: snap.filter(|_| unfiltered).map(|snap| &snap.tombstones),
             segments: snap.map(|snap| &snap.segs),
+            by,
         }
     }
 
@@ -735,7 +755,7 @@ impl SegmentedTable {
         if plan.cold.is_empty() && plan.cold_same.is_empty() {
             return Ok(Vec::new());
         }
-        let seen = self.round_seen(held, None);
+        let seen = self.round_seen(held, None, (deadline, DeadlineSite::StorageUpdate));
         let hot = self.hot.as_ref();
         Self::claim_prepared(hot, &self.segment_mgr, &plan.cold, |c| c.row_id, &seen)?;
         let holds = Self::hold_prepared(hot, &self.segment_mgr, &plan.cold_same, &seen, deadline);
@@ -843,7 +863,7 @@ impl SegmentedTable {
         if seen.segments.is_some_and(|read| mgr.segments_are(read)) {
             return Ok(());
         }
-        match mgr.first_in_no_volume(rows.iter().map(row_id)) {
+        match mgr.first_in_no_volume(rows.iter().map(row_id), seen.by)? {
             Some(id) => Err(Self::write_conflict(mgr, id)),
             None => Ok(()),
         }
@@ -859,8 +879,8 @@ impl SegmentedTable {
         let txn_id = self.txn_id();
         // The cold rows named are read, set and checked outside the fence;
         // the ids no cold volume holds are the hot store's
-        let prepared =
-            self.prepare_cold_updates(&self.segment_mgr, Some(row_ids), None, setter, deadline)?;
+        let mgr = &self.segment_mgr;
+        let prepared = self.prepare_cold_updates(mgr, Some(row_ids), None, setter, deadline)?;
         let mut plan = PlannedUpdate {
             cold: prepared.changes,
             cold_same: prepared.same,
@@ -878,7 +898,6 @@ impl SegmentedTable {
                 deadline,
             )
         };
-        let mgr = &self.segment_mgr;
         Self::publish_prepared(&mut self.hot, mgr, txn_id, (plan, held), planned)
     }
 

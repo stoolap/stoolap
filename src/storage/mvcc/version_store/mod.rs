@@ -321,9 +321,10 @@ pub struct WriteSetEntry {
     /// The version read is a volume's copy of the row: the indexes that
     /// keep sealed rows held its keys, the hot indexes never did
     pub sealed: bool,
-    /// Another claim of the transaction met this entry, so a statement that
-    /// fails does not let its claim go
-    pub shared: bool,
+    /// The transaction's claims that met this entry, the one that made it
+    /// among them, and that no failed statement let go; the row's claim goes
+    /// with the last
+    pub claims: u32,
 }
 
 /// The claim on a committed row an UPDATE matched and left as it is

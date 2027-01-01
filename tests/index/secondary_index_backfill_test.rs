@@ -782,6 +782,74 @@ fn replacing_a_side_file_leaves_its_readers_on_their_own_bytes() {
     );
 }
 
+/// A pass in the setter of an UPDATE of another table, under its seal fence,
+/// keeps the side files it replaces until the fence ends, and of the segment
+/// maps it publishes one each only the first few.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_pass_under_a_seal_fence_keeps_each_side_file_once_and_no_map_with_it() {
+    use stoolap::core::{Row, Value};
+    use stoolap::storage::traits::Engine;
+    use stoolap::test_failpoints::{
+        kept_at_fence_ends, under_seal_fence, volume_file_drops_by_fence,
+    };
+    let _serial = serial();
+    let since = |now: (usize, usize), then: (usize, usize)| (now.0 - then.0, now.1 - then.1);
+    let mut found = Vec::new();
+    for replaced in [false, true] {
+        for volumes in [3, 12] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = open(dir.path(), "");
+            for table in ["t", "u"] {
+                let columns = "(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)";
+                db.execute(&format!("CREATE TABLE {table} {columns}"), ())
+                    .unwrap();
+            }
+            for id in 1..=volumes {
+                db.execute("INSERT INTO t VALUES ($1, $1, $1)", (id,))
+                    .unwrap();
+                db.engine().seal_for_test().unwrap();
+            }
+            db.execute("INSERT INTO u VALUES (100, 0, 0)", ()).unwrap();
+            db.execute("CREATE INDEX idx_t_k ON t(k)", ()).unwrap();
+            if replaced {
+                assert_eq!(backfill(&db, None)["built"], volumes);
+                db.execute("CREATE INDEX idx_t_v ON t(v)", ()).unwrap();
+            }
+            let all = volumes as usize;
+            let sides = || side_names(dir.path(), "t").len();
+            let before = if replaced { all } else { 0 };
+            assert_eq!(sides(), before);
+            let (kept, dropped) = (kept_at_fence_ends(), volume_file_drops_by_fence());
+            let mut txn = db.engine().begin_transaction().unwrap();
+            let mut u = txn.get_table("u").unwrap();
+            let mut set = |_: i64, mut row: Row| {
+                assert!(under_seal_fence());
+                assert_eq!(backfill(&db, None)["built"], volumes);
+                assert_eq!(sides(), before + all, "one went under the fence");
+                row.set(1, Value::Integer(9))?;
+                Ok((row, true))
+            };
+            assert_eq!(u.update_by_row_ids(&[100], &mut set).unwrap(), 1);
+            assert_eq!(sides(), all);
+            // Under it, the pass's own look at each file it staged
+            let dropped = since(volume_file_drops_by_fence(), dropped);
+            assert_eq!(dropped, (before, all));
+            let (maps, files) = since(kept_at_fence_ends(), kept);
+            found.push((replaced, volumes, maps, files));
+            drop(u);
+            txn.rollback().unwrap();
+        }
+    }
+    let expected = [
+        (false, 3, 3, 0),
+        (false, 12, 4, 8),
+        (true, 3, 3, 0),
+        (true, 12, 4, 8),
+    ];
+    assert_eq!(found, expected, "(replaced, volumes, maps, files)");
+}
+
 /// A replacement discarded at publication leaves the attached file and a
 /// later replacement alone: the file count holds through close and reopen.
 #[cfg(feature = "test-failpoints")]

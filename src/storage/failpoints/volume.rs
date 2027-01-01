@@ -1525,6 +1525,17 @@ pub(crate) fn hot_published() {
 thread_local! {
     static COLD_ROUND_SETTLED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COLD_ROUND_SNAPSHOT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SETTLED_VOLUMES_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next cold round has read the volumes of
+/// the settled state and still holds the seal fence
+pub fn after_settled_volumes_read(hook: impl FnOnce() + 'static) {
+    SETTLED_VOLUMES_READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn settled_volumes_read() {
+    run_hook(&SETTLED_VOLUMES_READ_HOOK);
 }
 
 /// Run once on this thread when an UPDATE's cold round has read its
@@ -1555,7 +1566,10 @@ pub(crate) fn cold_round_settled() {
 
 thread_local! {
     static COLD_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SEAL_FENCE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static KEPT_AT_FENCE_ENDS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+    static KEPT_MAPS_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static KEPT_MAPS_LET_GO_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static BLOCK_FILE_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     static VOLUME_FILE_READS_BY_DEPTH: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
@@ -1567,22 +1581,44 @@ pub fn cold_rounds() -> usize {
     COLD_ROUNDS.with(std::cell::Cell::get)
 }
 
-pub(crate) fn seal_fence_entered() {
-    SEAL_FENCE_DEPTH.with(|d| d.set(d.get() + 1));
-}
-
 /// Whether this thread holds the read side of a table's seal fence now
 pub fn under_seal_fence() -> bool {
-    SEAL_FENCE_DEPTH.with(|d| d.get() > 0)
+    crate::storage::held::under_fence()
 }
 
-pub(crate) fn seal_fence_left() {
-    SEAL_FENCE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+/// What this thread kept until its outermost seal fences ended: (segment maps,
+/// files and volumes without one kept apart from a map)
+pub fn kept_at_fence_ends() -> (usize, usize) {
+    KEPT_AT_FENCE_ENDS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn kept_until_fence_end(maps: usize, files: usize) {
+    KEPT_AT_FENCE_ENDS.with(|n| n.set((n.get().0 + maps, n.get().1 + files)));
+}
+
+/// Times this thread walked a segment map for files it does not keep yet
+#[cfg(test)]
+pub(crate) fn kept_maps_compared() -> usize {
+    KEPT_MAPS_COMPARED.with(std::cell::Cell::get)
+}
+
+pub(crate) fn kept_map_compared() {
+    KEPT_MAPS_COMPARED.with(|n| n.set(n.get() + 1));
+}
+
+/// Run once on this thread when it next lets go of the segment maps it kept
+/// for the end of its outermost seal fence, before the first of them goes
+pub fn before_kept_maps_go(hook: impl FnOnce() + 'static) {
+    KEPT_MAPS_LET_GO_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn kept_maps_let_go() {
+    run_hook(&KEPT_MAPS_LET_GO_HOOK);
 }
 
 /// One more read in `counter`, as (outside, under) the seal fence
 fn count_by_fence_depth(counter: &'static std::thread::LocalKey<std::cell::Cell<(usize, usize)>>) {
-    let under = SEAL_FENCE_DEPTH.with(std::cell::Cell::get) > 0;
+    let under = under_seal_fence();
     counter.with(|c| {
         let (outside, inside) = c.get();
         c.set(if under {
@@ -1681,6 +1717,20 @@ pub(crate) fn cold_claim_taken() {
     if let Some(hook) = hook {
         hook();
     }
+}
+
+thread_local! {
+    static CLAIM_VOLUMES_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next claim has taken the volumes it
+/// looks for its rows in and not yet looked in one
+pub fn after_claim_volumes_taken(hook: impl FnOnce() + 'static) {
+    CLAIM_VOLUMES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn claim_volumes_taken() {
+    run_hook(&CLAIM_VOLUMES_TAKEN_HOOK);
 }
 
 /// Segment maps this thread copied to publish reloaded volumes
@@ -2183,9 +2233,13 @@ pub(super) fn reset() {
     HOT_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_ROUND_SETTLED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_ROUND_SNAPSHOT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SETTLED_VOLUMES_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
     INSERT_COLD_SNAPSHOT_HOOK.with(|slot| *slot.borrow_mut() = None);
     INSERT_ROW_CLASSIFIED_HOOK.with(|slot| *slot.borrow_mut() = None);
     READ_PATHS.with(|paths| paths.borrow_mut().clear());
     INDEX_BOUND_HOT_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_CLAIM_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    CLAIM_VOLUMES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    KEPT_MAPS_LET_GO_HOOK.with(|slot| *slot.borrow_mut() = None);
+    ROW_ORDER_ASKED_HOOK.with(|slot| *slot.borrow_mut() = None);
 }

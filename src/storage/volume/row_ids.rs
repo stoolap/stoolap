@@ -289,6 +289,23 @@ fn is_run(ids: &[i64]) -> bool {
     ids.windows(2).all(|w| w[0].checked_add(1) == Some(w[1]))
 }
 
+/// Whether every id is larger than the one before it, `pay` called before
+/// each run of ids compared
+fn ascending_paying<T: Ord>(
+    ids: &[T],
+    pay: &mut impl FnMut(usize) -> crate::core::Result<()>,
+) -> crate::core::Result<bool> {
+    let mut before: Option<&T> = None;
+    for run in ids.chunks(crate::common::deadline::CHARGE_BEAT) {
+        pay(run.len())?;
+        if before.is_some_and(|id| *id >= run[0]) || !run.windows(2).all(|w| w[0] < w[1]) {
+            return Ok(false);
+        }
+        before = run.last();
+    }
+    Ok(true)
+}
+
 static NONE: RowIds = RowIds(Repr::Range { start: 0, len: 0 });
 
 impl RowIds {
@@ -444,6 +461,18 @@ impl RowIds {
             Repr::Range { .. } | Repr::Blocks(_) => true,
             Repr::Offsets { offsets, .. } => offsets.windows(2).all(|w| w[0] < w[1]),
             Repr::Full(ids) => ids.windows(2).all(|w| w[0] < w[1]),
+        }
+    }
+
+    /// [`Self::ascends`], calling `pay` before each run of ids it compares
+    pub(crate) fn ascends_paying(
+        &self,
+        pay: &mut impl FnMut(usize) -> crate::core::Result<()>,
+    ) -> crate::core::Result<bool> {
+        match &self.0 {
+            Repr::Range { .. } | Repr::Blocks(_) => Ok(true),
+            Repr::Offsets { offsets, .. } => ascending_paying(offsets, pay),
+            Repr::Full(ids) => ascending_paying(ids, pay),
         }
     }
 
