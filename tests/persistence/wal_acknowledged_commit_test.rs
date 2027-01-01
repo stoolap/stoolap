@@ -446,6 +446,69 @@ fn close_drains_an_admitted_normal_marker_and_refuses_a_late_one() {
     );
 }
 
+/// Closes the log while `append` waits just before the buffer lock, and
+/// checks that the append is then refused and takes no LSN
+fn refused_by_a_close_before_its_lock<T: std::fmt::Debug + Send>(
+    wal: &WALManager,
+    append: impl FnOnce() -> stoolap::Result<T> + Send,
+) {
+    let before = wal.current_lsn();
+    let result = std::thread::scope(|scope| {
+        let (send, recv) = mpsc::channel();
+        let writer = scope.spawn(move || {
+            send.send(round_gate(fp::before_wal_append_lock)).unwrap();
+            append()
+        });
+        let (at_lock, take_lock) = recv.recv_timeout(ROUND_TIMEOUT).unwrap();
+        at_lock
+            .recv_timeout(ROUND_TIMEOUT)
+            .expect("the writer stops before the buffer lock");
+        wal.close().unwrap();
+        take_lock.send(()).unwrap();
+        writer.join().unwrap()
+    });
+    let after = wal.current_lsn();
+    assert!(
+        matches!(result, Err(Error::WalNotRunning)) && after == before,
+        "append={result:?}, LSN {before} -> {after}"
+    );
+}
+
+#[test]
+fn a_commit_waiting_for_the_buffer_lock_is_refused_after_close() {
+    let _guard = fp::FailpointGuard::new();
+    for mode in [SyncMode::None, SyncMode::Normal, SyncMode::Full] {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = wal(dir.path(), mode);
+        assert!(commit(&wal, 1));
+        insert(&wal, 2);
+        refused_by_a_close_before_its_lock(&wal, || wal.write_commit_marker(2));
+        drop(wal);
+        assert_eq!(replayed(dir.path()), [1], "{mode:?}");
+    }
+}
+
+#[test]
+fn a_none_schema_change_waiting_for_the_buffer_lock_is_refused_after_close() {
+    use stoolap::storage::mvcc::persistence::DDL_TXN_ID;
+    let _guard = fp::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wal = wal(dir.path(), SyncMode::None);
+    let unit = |op| vec![ddl_record(op), WALEntry::commit_marker(DDL_TXN_ID)];
+    wal.append_unit(unit(WALOperationType::CreateTable), false)
+        .unwrap();
+    refused_by_a_close_before_its_lock(&wal, || {
+        wal.append_unit(unit(WALOperationType::AlterTable), false)
+    });
+    drop(wal);
+    let operations = replayed_operations(dir.path());
+    assert!(
+        operations.contains(&WALOperationType::CreateTable)
+            && !operations.contains(&WALOperationType::AlterTable),
+        "{operations:?}"
+    );
+}
+
 #[test]
 fn close_does_not_leave_a_rejected_full_commit_marker() {
     if !in_full_round_child() {

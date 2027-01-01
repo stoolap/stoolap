@@ -191,6 +191,8 @@ impl WALManager {
     /// Admits an append under the same lock as the final drain.
     #[inline]
     fn buffer_for_append(&self) -> Result<MutexGuard<'_, Vec<u8>>> {
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::storage::failpoints::persistence::wal_append_locking();
         let buffer = self.buffer.lock();
         if !self.running.load(Ordering::Acquire) {
             return Err(Error::WalNotRunning);

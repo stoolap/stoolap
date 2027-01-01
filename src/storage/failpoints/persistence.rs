@@ -357,6 +357,20 @@ pub(crate) fn wal_failure_cleanup_starting() {
 }
 
 thread_local! {
+    static WAL_APPEND_LOCK_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next WAL append is about to take the
+/// buffer lock
+pub fn before_wal_append_lock(hook: impl FnOnce() + 'static) {
+    WAL_APPEND_LOCK_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn wal_append_locking() {
+    run_hook(&WAL_APPEND_LOCK_HOOK);
+}
+
+thread_local! {
     static RECORD_BUFFERED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
@@ -457,6 +471,7 @@ pub(super) fn reset() {
     WAL_CLOSE_SYNCED_HOOK.with(|slot| *slot.borrow_mut() = None);
     WAL_SWAP_HOOK.with(|slot| *slot.borrow_mut() = None);
     WAL_SWAPPED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    WAL_APPEND_LOCK_HOOK.with(|slot| *slot.borrow_mut() = None);
     RECORD_BUFFERED_HOOK.with(|slot| *slot.borrow_mut() = None);
     FAILURE_CLEANUP_HOOK.with(|slot| *slot.borrow_mut() = None);
     RETIRED_SETTLING_HOOK.with(|slot| *slot.borrow_mut() = None);
