@@ -92,6 +92,8 @@ PRAGMA wal_flush_trigger;   -- returns current buffer size
 | Normal | 1 | Fsync WAL at most once per second and on DDL operations. Similar to SQLite WAL mode with `synchronous=NORMAL`. | ~1s |
 | Full | 2 | Fsync on every WAL write. Maximum durability at the cost of write throughput. | 0 |
 
+In every mode, `TRUNCATE TABLE` syncs its WAL record before removing volume files.
+
 ### WAL Files
 
 WAL files are stored in the database directory:

@@ -71,6 +71,8 @@ mod table_id_move_test;
 mod table_identity_test;
 mod timestamp_nanos_fixture_test;
 mod transaction_table_replay_test;
+#[cfg(feature = "test-failpoints")]
+mod truncate_durability_test;
 mod v037_reading_test;
 mod vacuum_test;
 #[cfg(feature = "test-failpoints")]

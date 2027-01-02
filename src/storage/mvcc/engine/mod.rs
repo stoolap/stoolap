@@ -610,11 +610,12 @@ impl Engine for MVCCEngine {
         #[cfg(feature = "test-failpoints")]
         crate::storage::failpoints::volume::truncate_record_next();
 
-        // WAL FIRST: record the truncate before deleting segment files.
-        // If crash happens after WAL but before file deletion, WAL replay
-        // will re-execute the truncate. Orphan files are harmless.
-        if !self.should_skip_wal() {
-            self.record_ddl(table_name, WALOperationType::TruncateTable, &[])?;
+        // Sync the truncate before removing files even when ordinary commits do not sync.
+        if !self.should_skip_wal()
+            && let Some(ref pm) = *self.persistence
+            && pm.is_enabled()
+        {
+            pm.record_ddl_operation_synced(table_name, WALOperationType::TruncateTable, &[])?;
         }
 
         // Clear in-memory segment state
