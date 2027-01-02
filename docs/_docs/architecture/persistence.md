@@ -92,6 +92,8 @@ PRAGMA wal_flush_trigger;   -- returns current buffer size
 | Normal | 1 | Fsync WAL at most once per second and on DDL operations. Similar to SQLite WAL mode with `synchronous=NORMAL`. | ~1s |
 | Full | 2 | Fsync on every WAL write. Maximum durability at the cost of write throughput. | 0 |
 
+In every mode, `TRUNCATE TABLE` syncs its WAL record before removing volume files.
+
 ### WAL Files
 
 WAL files are stored in the database directory:
@@ -487,6 +489,8 @@ For backups:
 1. Create a manual snapshot: `PRAGMA snapshot;`
 2. Copy the entire database directory while the database is idle
 3. For hot backups, use filesystem snapshots (ZFS, LVM)
+
+If a WAL write or sync failure leaves the WAL unusable, `PRAGMA SNAPSHOT` and `PRAGMA RESTORE` refuse to proceed. Reopen the database before retrying. A snapshot refused for this reason does not replace any existing backup.
 
 ## Directory Structure
 

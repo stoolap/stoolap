@@ -490,6 +490,94 @@ fn test_a_snapshot_of_an_unavailable_table_fails_and_keeps_the_last_backup() {
     );
 }
 
+#[cfg(feature = "test-failpoints")]
+fn fail_truncate_sync(db: &Database, live: &std::path::Path) {
+    use stoolap::test_failpoints as fp;
+
+    fp::fail_wal_syncs_under(Some(live));
+    let truncated = db.execute("TRUNCATE TABLE t", ());
+    fp::fail_wal_syncs_under(None);
+    let error = truncated.unwrap_err();
+    assert!(error.to_string().contains("failpoint: WAL sync"), "{error}");
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn test_a_failed_truncate_cannot_replace_the_last_backup() {
+    use stoolap::test_failpoints as fp;
+
+    let _guard = fp::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    let db = Database::open(&format!(
+        "file://{}?sync=none&keep_snapshots=1&checkpoint_interval=3600",
+        live.display()
+    ))
+    .unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1), (2)", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute("PRAGMA SNAPSHOT", ()).unwrap();
+    let snapshots = live.join("snapshots");
+    let backup = files_under(&snapshots);
+    assert_eq!(
+        backup
+            .iter()
+            .filter(|(file, _)| file.starts_with(snapshots.join("t")))
+            .count(),
+        1
+    );
+
+    fail_truncate_sync(&db, &live);
+
+    let result = db.execute("PRAGMA SNAPSHOT", ());
+    let backup_unchanged = files_under(&snapshots) == backup;
+    assert!(
+        matches!(&result, Err(e) if e.to_string().contains("WAL is poisoned")) && backup_unchanged,
+        "snapshot returned {result:?}; prior backup unchanged: {backup_unchanged}"
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn test_restore_with_poisoned_wal_leaves_the_database_unchanged() {
+    let _guard = stoolap::test_failpoints::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    let dsn = format!(
+        "file://{}?sync=none&checkpoint_interval=3600&checkpoint_on_close=off",
+        live.display()
+    );
+    let db = Database::open(&dsn).unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1), (2)", ()).unwrap();
+    db.execute("PRAGMA SNAPSHOT", ()).unwrap();
+    db.execute("INSERT INTO t VALUES (3)", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    fail_truncate_sync(&db, &live);
+
+    let volumes = live.join("volumes");
+    let wal = live.join("wal");
+    let old_volumes = files_under(&volumes);
+    let old_wal = files_under(&wal);
+    let error = db.execute("PRAGMA RESTORE", ()).unwrap_err();
+    assert!(error.to_string().contains("WAL is poisoned"), "{error}");
+    assert!(files_under(&volumes) == old_volumes, "volumes changed");
+    assert!(files_under(&wal) == old_wal, "WAL files changed");
+
+    db.begin().unwrap().rollback().unwrap();
+    let _ = db.close();
+    let db = Database::open(&dsn).unwrap();
+    let ids: Vec<i64> = db
+        .query("SELECT id FROM t ORDER BY id", ())
+        .unwrap()
+        .map(|row| row.unwrap().get(0).unwrap())
+        .collect();
+    assert_eq!(ids, [1, 2, 3]);
+}
+
 #[test]
 fn test_no_compaction_of_an_unavailable_table_drops_a_tombstone() {
     let dir = tempfile::tempdir().unwrap();

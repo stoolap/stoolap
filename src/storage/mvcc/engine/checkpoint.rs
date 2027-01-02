@@ -190,6 +190,8 @@ impl MVCCEngine {
             && manifest_error.is_none()
             && let Some(ref pm) = *self.persistence
         {
+            let _ddl = self.ddl_guard();
+            pm.check_wal_writable()?;
             pm.publish_checkpoint(checkpoint_lsn)?;
         }
 
