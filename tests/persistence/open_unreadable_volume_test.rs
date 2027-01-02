@@ -567,6 +567,7 @@ fn test_restore_with_poisoned_wal_leaves_the_database_unchanged() {
     assert!(files_under(&volumes) == old_volumes, "volumes changed");
     assert!(files_under(&wal) == old_wal, "WAL files changed");
 
+    db.begin().unwrap().rollback().unwrap();
     let _ = db.close();
     let db = Database::open(&dsn).unwrap();
     let ids: Vec<i64> = db
