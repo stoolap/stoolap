@@ -862,6 +862,8 @@ pub struct ColumnBloomFilter {
     bits: Vec<u64>,
     /// Number of bits
     num_bits: usize,
+    #[cfg(target_pointer_width = "32")]
+    legacy_32: bool,
 }
 
 impl ColumnBloomFilter {
@@ -878,6 +880,8 @@ impl ColumnBloomFilter {
         Self {
             bits: vec![0u64; num_words],
             num_bits,
+            #[cfg(target_pointer_width = "32")]
+            legacy_32: false,
         }
     }
 
@@ -928,11 +932,22 @@ impl ColumnBloomFilter {
         self.add_raw(0, &[]);
     }
 
+    #[inline]
+    fn bit_positions(h: u64, num_bits: usize) -> impl Iterator<Item = usize> {
+        let step = h >> 32;
+        (0..3u64).map(move |i| (h.wrapping_add(i.wrapping_mul(step)) % num_bits as u64) as usize)
+    }
+
+    // Older 32-bit writers truncated the hash and wrapped before taking the remainder.
+    #[inline]
+    fn legacy_32_bit_positions(h: u64, num_bits: usize) -> impl Iterator<Item = usize> {
+        let start = h as u32;
+        let step = (h >> 32) as u32;
+        (0..3u32).map(move |i| start.wrapping_add(i.wrapping_mul(step)) as usize % num_bits)
+    }
+
     fn insert_hash(&mut self, h: u64) {
-        let h1 = h as usize;
-        let h2 = (h >> 32) as usize;
-        for i in 0..3usize {
-            let bit = (h1.wrapping_add(i.wrapping_mul(h2))) % self.num_bits;
+        for bit in Self::bit_positions(h, self.num_bits) {
             self.bits[bit / 64] |= 1u64 << (bit % 64);
         }
     }
@@ -949,27 +964,27 @@ impl ColumnBloomFilter {
     /// multiple volumes to avoid redundant hashing of the same value.
     #[inline]
     pub fn might_contain_hash(&self, h: u64) -> bool {
-        let h1 = h as usize;
-        let h2 = (h >> 32) as usize;
-        for i in 0..3usize {
-            let bit = (h1.wrapping_add(i.wrapping_mul(h2))) % self.num_bits;
-            if self.bits[bit / 64] & (1u64 << (bit % 64)) == 0 {
-                return false;
-            }
-        }
-        true
+        #[cfg(target_pointer_width = "32")]
+        let legacy_32 = self.legacy_32;
+        #[cfg(not(target_pointer_width = "32"))]
+        let legacy_32 = false;
+        self.probe_hash_bits(h, legacy_32)
     }
 
-    /// [`Self::might_contain_hash`] for a filter of a build of either word
-    /// size: `insert_hash` places the bits in the word of the build it runs in
+    #[inline]
+    fn probe_hash_bits(&self, h: u64, legacy_32: bool) -> bool {
+        self.contains_bits(Self::bit_positions(h, self.num_bits))
+            || (legacy_32 && self.contains_bits(Self::legacy_32_bit_positions(h, self.num_bits)))
+    }
+
+    #[inline]
+    fn contains_bits(&self, mut positions: impl Iterator<Item = usize>) -> bool {
+        positions.all(|bit| self.bits[bit / 64] & (1u64 << (bit % 64)) != 0)
+    }
+
+    /// Probe both rules for a legacy V4 filter, regardless of the reader's word size.
     pub(super) fn might_contain_hash_of_any_build(&self, h: u64) -> bool {
-        let (low, high) = (h as u32, (h >> 32) as u32);
-        let set = |place: u64| {
-            let bit = (place % self.num_bits as u64) as usize;
-            self.bits[bit / 64] & (1u64 << (bit % 64)) != 0
-        };
-        (0..3).all(|i| set(h.wrapping_add(i * u64::from(high))))
-            || (0..3).all(|i| set(u64::from(low.wrapping_add(high.wrapping_mul(i)))))
+        self.probe_hash_bits(h, true)
     }
 
     /// Compute bloom filter hash for a Value. Can be called once and reused
@@ -1033,7 +1048,15 @@ impl ColumnBloomFilter {
         Self {
             bits,
             num_bits: safe_num_bits,
+            #[cfg(target_pointer_width = "32")]
+            legacy_32: true,
         }
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    pub(super) fn with_legacy_32(mut self, legacy_32: bool) -> Self {
+        self.legacy_32 = legacy_32;
+        self
     }
 
     /// Stable FNV-1a hash that is deterministic across Rust versions.
@@ -1201,6 +1224,42 @@ fn is_nan(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bloom_positions_are_stable_across_pointer_widths() {
+        let hash = ColumnBloomFilter::hash_value_static(&Value::Integer(0));
+        assert_eq!(
+            ColumnBloomFilter::bit_positions(hash, 100).collect::<Vec<_>>(),
+            [76, 16, 56]
+        );
+        assert_eq!(
+            ColumnBloomFilter::legacy_32_bit_positions(hash, 100).collect::<Vec<_>>(),
+            [36, 76, 20]
+        );
+
+        let mut bloom = ColumnBloomFilter::new(10);
+        bloom.add_i64(0);
+        assert_eq!(bloom.bits(), [(1u64 << 16) | (1u64 << 56), 1u64 << 12]);
+    }
+
+    #[test]
+    fn bloom_legacy_section_uses_the_reader_architecture() {
+        let hash = ColumnBloomFilter::hash_value_static(&Value::Integer(0));
+        let restored = |words: [u64; 2]| {
+            let bytes: Vec<u8> = words.into_iter().flat_map(u64::to_le_bytes).collect();
+            ColumnBloomFilter::from_parts(100, &bytes)
+        };
+        let canonical = restored([(1 << 16) | (1 << 56), 1 << 12]);
+        let legacy = restored([(1 << 36) | (1 << 20), 1 << 12]);
+        assert!(canonical.might_contain_hash(hash));
+        assert!(legacy.might_contain_hash_of_any_build(hash));
+        assert_eq!(
+            legacy.might_contain_hash(hash),
+            cfg!(target_pointer_width = "32")
+        );
+        #[cfg(target_pointer_width = "32")]
+        assert!(!legacy.with_legacy_32(false).might_contain_hash(hash));
+    }
 
     #[test]
     fn dict_matching_offsets_reads_every_filter_and_skips_nulls() {

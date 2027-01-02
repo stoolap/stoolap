@@ -595,7 +595,7 @@ fn read_volume_v5(
     path: &Path,
 ) -> Result<FrozenVolume> {
     use super::format::{
-        V5_BLOOMS, V5_COLUMNS, V5_DICT, V5_GROUPS, V5_LOCATOR, V5_ROW_IDS, V5_STATS, V5_ZONES,
+        V5_COLUMNS, V5_DEFERRED, V5_DICT, V5_GROUPS, V5_LOCATOR, V5_ROW_IDS, V5_STATS, V5_ZONES,
     };
     let fail = |e: std::io::Error| crate::core::Error::internal(format!("{:?}: {}", path, e));
     let inv = |msg: &str| crate::core::Error::internal(format!("{:?}: V5: {}", path, msg));
@@ -604,8 +604,7 @@ fn read_volume_v5(
     let known = [
         V5_COLUMNS, V5_GROUPS, V5_DICT, V5_ROW_IDS, V5_ZONES, V5_STATS,
     ];
-    let mut opened =
-        super::v5::open(len, &known, &[V5_BLOOMS, V5_LOCATOR], &read_at).map_err(fail)?;
+    let mut opened = super::v5::open(len, &known, V5_DEFERRED, &read_at).map_err(fail)?;
     let super::format::V5Metadata { mut meta, bounds } =
         super::format::v5_metadata_from_sections(&mut opened.meta, &opened.root).map_err(fail)?;
     // The locator is read on the first lookup by row id
@@ -620,11 +619,7 @@ fn read_volume_v5(
             crc,
         });
     // A column's bloom words are read on its first probe
-    let section = opened
-        .deferred
-        .iter()
-        .find(|s| s.0 == V5_BLOOMS)
-        .map(|&(_, enc, at, len, _)| (enc, at, len));
+    let section = super::format::v5_bloom_section(&opened.deferred).map_err(fail)?;
     let cols = meta.col_type_tags.len();
     meta.bloom_filters =
         super::writer::VolumeBlooms::from_section(&handle, section, cols, &read_at)
@@ -809,7 +804,7 @@ fn verify_v5(
     recorded: Option<&super::writer::FileIdentity>,
 ) -> std::io::Result<usize> {
     use super::format::{
-        V5_BLOOMS, V5_COLUMNS, V5_DICT, V5_GROUPS, V5_LOCATOR, V5_ROW_IDS, V5_STATS, V5_ZONES,
+        V5_COLUMNS, V5_DEFERRED, V5_DICT, V5_GROUPS, V5_ROW_IDS, V5_STATS, V5_ZONES,
     };
     let damaged = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
     let len = file.metadata()?.len();
@@ -817,7 +812,7 @@ fn verify_v5(
     let known = [
         V5_COLUMNS, V5_GROUPS, V5_DICT, V5_ROW_IDS, V5_ZONES, V5_STATS,
     ];
-    let mut opened = super::v5::open(len, &known, &[V5_BLOOMS, V5_LOCATOR], &read_at)?;
+    let mut opened = super::v5::open(len, &known, V5_DEFERRED, &read_at)?;
     if recorded.is_some_and(|recorded| *recorded != opened.identity) {
         return Err(damaged("not the file the manifest records".to_string()));
     }
@@ -826,8 +821,8 @@ fn verify_v5(
     let cols = meta.col_type_tags.len();
     let name = |col: usize| meta.column_names.get(col).map_or("?", String::as_str);
     let mut buf = Vec::new();
-    if let Some(&(_, enc, at, len, _)) = opened.deferred.iter().find(|s| s.0 == V5_BLOOMS) {
-        let places = super::format::v5_bloom_places(enc, at, len, cols, &read_at)?;
+    if let Some(section) = super::format::v5_bloom_section(&opened.deferred)? {
+        let places = super::format::v5_bloom_places(section, cols, &read_at)?;
         for (col, place) in places.iter().enumerate() {
             let Some(place) = place else { continue };
             buf.resize(place.words * 8, 0);
@@ -1718,7 +1713,7 @@ mod tests {
     #[test]
     fn a_volume_open_lists_no_skipped_section_and_allocates_none_for_it() {
         use super::super::format::{
-            V5_BLOOMS, V5_COLUMNS, V5_DICT, V5_GROUPS, V5_ROW_IDS, V5_STATS, V5_ZONES,
+            V5_COLUMNS, V5_DEFERRED, V5_DICT, V5_GROUPS, V5_ROW_IDS, V5_STATS, V5_ZONES,
         };
         let dir = tempfile::tempdir().unwrap();
         let path = write_volume_to_disk(dir.path(), "t", 1, &mixed_volume(1_000)).unwrap();
@@ -1728,9 +1723,24 @@ mod tests {
         let known = [
             V5_COLUMNS, V5_GROUPS, V5_DICT, V5_ROW_IDS, V5_ZONES, V5_STATS,
         ];
-        let opened = super::super::v5::open(len, &known, &[V5_BLOOMS], &read_at).unwrap();
+        let opened = super::super::v5::open(len, &known, V5_DEFERRED, &read_at).unwrap();
         assert_eq!(opened.skipped.capacity(), 0, "the open allocated a list");
         assert_eq!(opened.deferred.len(), 1, "the bloom section, deferred");
+    }
+
+    #[test]
+    fn a_volume_rejects_both_bloom_section_kinds() {
+        use super::super::format::{v5_bloom_section, V5_BLOOMS, V5_BLOOMS_64};
+        let legacy = (V5_BLOOMS, 1, 64, 48, 0);
+        let canonical = (V5_BLOOMS_64, 1, 112, 48, 0);
+        assert_eq!(v5_bloom_section(&[legacy]).unwrap().unwrap().0, V5_BLOOMS);
+        assert_eq!(
+            v5_bloom_section(&[canonical]).unwrap().unwrap().0,
+            V5_BLOOMS_64
+        );
+        let err = v5_bloom_section(&[legacy, canonical]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("multiple bloom sections"));
     }
 
     #[test]

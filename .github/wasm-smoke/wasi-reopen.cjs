@@ -16,8 +16,11 @@
 // gives the database a secondary index, so closing it builds a side file),
 // closes it and opens it again. Then scans sealed rows beside hidden ids far
 // from theirs. A Rust panic surfaces as a wasm trap, which fails the run.
-// Usage: node wasi-reopen.cjs <stoolap.wasm>
+// Also reads native and legacy WASI volumes, and reopens a new WASI volume natively.
+// Usage: node wasi-reopen.cjs <stoolap.wasm> <native stoolap>
 
+const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -67,10 +70,31 @@ function sideFiles(dir) {
     .filter((name) => name.endsWith(".sidx"));
 }
 
+function assertBloomSection(writer, expectedKind) {
+  const dir = path.join(hostDir, writer);
+  const volumes = fs.readdirSync(dir, { recursive: true }).filter((name) => name.endsWith(".vol"));
+  assert(volumes.length > 0, `${writer} writer did not seal a volume`);
+  for (const volume of volumes) {
+    const bytes = fs.readFileSync(path.join(dir, volume));
+    assert.equal(bytes.toString("ascii", bytes.length - 4), "STV5", volume);
+    // The V5 footer names the section table: count, entry size, then entries.
+    const table = Number(bytes.readBigUInt64LE(bytes.length - 32));
+    const count = bytes.readUInt32LE(table);
+    const size = bytes.readUInt32LE(table + 4);
+    const blooms = [];
+    for (let i = 0; i < count; i++) {
+      const entry = table + 8 + i * size;
+      const kind = bytes.readUInt32LE(entry);
+      if (kind === 9 || kind === 12) blooms.push([kind, bytes.readUInt32LE(entry + 4)]);
+    }
+    assert.deepEqual(blooms, [[expectedKind, 0]], `${writer}: expected only optional Bloom section ${expectedKind}`);
+  }
+}
+
 const out = api.__wbindgen_malloc(8, 8);
 
-function open() {
-  if (call("open", () => api.stoolap_open(cstr("file:///data/db"), out)) !== 0) {
+function open(name = "db") {
+  if (call("open", () => api.stoolap_open(cstr(`file:///data/${name}`), out)) !== 0) {
     console.error(`      ${readCstr(api.stoolap_errmsg(0))}`);
     process.exit(1);
   }
@@ -83,6 +107,31 @@ function exec(db, sql) {
     process.exit(1);
   }
   return new DataView(api.memory.buffer).getBigInt64(out, true);
+}
+
+function queryIntegers(db, sql) {
+  assert.equal(call(sql, () => api.stoolap_query(db, cstr(sql), out)), 0);
+  const rows = new DataView(api.memory.buffer).getUint32(out, true);
+  try {
+    const names = Array.from({ length: api.stoolap_rows_column_count(rows) },
+      (_, i) => readCstr(api.stoolap_rows_column_name(rows, i)));
+    const result = [];
+    let rc;
+    while ((rc = api.stoolap_rows_next(rows)) === 100) {
+      result.push(Object.fromEntries(names.map((name, i) => [name, api.stoolap_rows_column_int64(rows, i)])));
+    }
+    assert.equal(rc, 101, sql);
+    return result;
+  } finally {
+    api.stoolap_rows_close(rows);
+  }
+}
+
+function nativeQuery(name, sql) {
+  const output = execFileSync(process.argv[3], [
+    "--agent", "-d", `file://${path.join(hostDir, name)}`, "-e", sql,
+  ], { encoding: "utf8" });
+  return output.trim().split("\n").map((line) => JSON.parse(line)).find((row) => row.stmt === 1).rows;
 }
 
 let db = open();
@@ -115,7 +164,6 @@ exec(db, "DELETE FROM s WHERE id = 4294968796");
 exec(db, "INSERT INTO s VALUES (4294968797, 1), (-4294965794, 1)");
 const copied = exec(db, "INSERT INTO copied SELECT id, v FROM s WHERE v < 10000");
 close(db);
-fs.rmSync(hostDir, { recursive: true, force: true });
 
 if (affected !== 1n) {
   console.error(`the reopened database updated ${affected} rows, 1 expected`);
@@ -124,4 +172,43 @@ if (affected !== 1n) {
 if (copied !== 10002n) {
   console.error(`the scan of sealed and new rows gave ${copied} rows, 10002 expected`);
   process.exit(1);
+}
+
+try {
+  const nativeDir = path.join(hostDir, "native");
+  nativeQuery("native", `CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER);
+     CREATE INDEX t_k ON t(k);
+     INSERT INTO t SELECT value + 1, ((value * 37) % 100) * 15, ((value * 37) % 100) * 15
+         FROM generate_series(0, 99);
+     PRAGMA CHECKPOINT;`);
+  assert(sideFiles(nativeDir).length > 0, "the native CLI did not seal the indexed table");
+  assertBloomSection("native", 9);
+
+  db = open("native");
+  const stats = "PRAGMA INDEX_READ_STATS";
+  const [before] = queryIntegers(db, stats);
+  assert.deepEqual(queryIntegers(db, "SELECT id FROM t WHERE k = 0"), [{ id: 1n }]);
+  const [after] = queryIntegers(db, stats);
+  assert(after.probes > before.probes, "indexed equality must probe the side file");
+  assert(after.candidates > before.candidates, "the side file must yield a candidate");
+  const scan = "SELECT id FROM t WHERE v = 0";
+  assert.deepEqual(queryIntegers(db, scan), [{ id: 1n }]);
+  close(db);
+
+  fs.cpSync(path.join(__dirname, "../../tests/fixtures/wasi_bloom_legacy"),
+    path.join(hostDir, "legacy"), { recursive: true });
+  db = open("legacy");
+  assert.deepEqual(queryIntegers(db, scan), [{ id: 1n }], "legacy WASI Bloom positions");
+  close(db);
+
+  db = open("wasi");
+  exec(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+  exec(db, "INSERT INTO t VALUES (1, 0)");
+  exec(db, "INSERT INTO t SELECT value + 1, 1 FROM generate_series(1, 9)");
+  exec(db, "PRAGMA CHECKPOINT");
+  close(db);
+  assertBloomSection("wasi", 12);
+  assert.deepEqual(nativeQuery("wasi", scan), [[1]], "native read of a WASI volume");
+} finally {
+  fs.rmSync(hostDir, { recursive: true, force: true });
 }

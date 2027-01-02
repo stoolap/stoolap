@@ -679,8 +679,8 @@ impl VolumeFileWriter {
         // is handed over removes it, since nothing has published it
         let blooms = raw_sections
             .iter()
-            .find(|s| s.0 == super::format::V5_BLOOMS)
-            .map(|&(_, enc, at, len)| (enc, at, len));
+            .find(|s| s.0 == super::format::V5_WRITTEN_BLOOMS)
+            .copied();
         let published = self.publish(&kinds, &dict_tables, meta, blooms, col_count, num_groups);
         match published {
             Ok(volume) => {
@@ -702,7 +702,7 @@ impl VolumeFileWriter {
         kinds: &[(u8, u8)],
         dict_tables: &[Vec<crate::common::SmartString>],
         meta: super::writer::VolumeMeta,
-        blooms: Option<(u8, u64, u64)>,
+        blooms: Option<super::v5::RawSection>,
         col_count: usize,
         num_groups: usize,
     ) -> Result<FrozenVolume> {
@@ -801,7 +801,7 @@ mod tests {
     use crate::core::{DataType, Row, SchemaBuilder, Value};
     use crate::storage::volume::column::ColumnData;
     use crate::storage::volume::format::{
-        V5_BLOOMS, V5_COLUMNS, V5_DICT, V5_GROUPS, V5_ROW_IDS, V5_STATS, V5_ZONES,
+        V5_COLUMNS, V5_DICT, V5_GROUPS, V5_ROW_IDS, V5_STATS, V5_WRITTEN_BLOOMS, V5_ZONES,
     };
     use crate::storage::volume::io::{read_volume_from_disk, write_volume_to_disk};
 
@@ -827,7 +827,13 @@ mod tests {
             Ok(())
         };
         let known = [
-            V5_COLUMNS, V5_GROUPS, V5_DICT, V5_ROW_IDS, V5_ZONES, V5_BLOOMS, V5_STATS,
+            V5_COLUMNS,
+            V5_GROUPS,
+            V5_DICT,
+            V5_ROW_IDS,
+            V5_ZONES,
+            V5_WRITTEN_BLOOMS,
+            V5_STATS,
         ];
         let o =
             crate::storage::volume::v5::open(bytes.len() as u64, &known, &[], &read_at).unwrap();
