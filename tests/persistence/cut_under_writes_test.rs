@@ -481,16 +481,23 @@ fn a_load_into_volumes_over_the_boundary_holds_the_cut() {
             CheckpointMetadata::read_from_file(&meta.join("checkpoint.meta"))
                 .map_or(0, |meta| meta.lsn)
         };
+        let checked = Arc::new(AtomicBool::new(false));
+        let ran = Arc::clone(&checked);
         fp::before_volume_load_publishes(move || {
             let before = lsn();
             engine.background_checkpoint_for_test().unwrap();
             assert_eq!(lsn(), before, "the rows are in the log alone");
+            ran.store(true, Ordering::Release);
         });
         let sql = format!(
             "COPY t FROM '{}' WITH (FORMAT CSV, HEADER true)",
             input.display()
         );
         assert_eq!(live.db.execute(&sql, ()).unwrap(), LOADED);
+        assert!(
+            checked.load(Ordering::Acquire),
+            "sync={sync}: no cycle ran within the load"
+        );
         let all: Rows = (1..=LOADED).map(|id| (id, id)).collect();
         live.copies("loaded")();
         assert_a_state(&live, sync, "loaded", &[Rows::new(), all.clone()]);
@@ -849,6 +856,123 @@ fn a_table_created_in_an_open_transaction_holds_the_boundary() {
     for image in [live.power("ended"), live.killed("ended")] {
         let db = open(&image, "normal");
         assert_eq!(pairs(&db, "SELECT id, n FROM c"), [(1, 2)]);
+    }
+}
+
+#[test]
+fn a_cycle_on_an_empty_database_does_not_stop_later_cuts() {
+    for sync in MODES {
+        let live = Live::new(sync);
+        assert!(!live.cycle(), "sync={sync}: there is no log to cut");
+        exec(&live.db, "PRAGMA CHECKPOINT");
+        exec(
+            &live.db,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        );
+        for id in 1..=3 {
+            exec(&live.db, &format!("INSERT INTO t VALUES ({id}, {id})"));
+            assert!(live.cycle(), "sync={sync}, row {id}");
+        }
+        live.copies("cut")();
+        let all: Rows = (1..=3).map(|id| (id, id)).collect();
+        assert_a_state(&live, "full", "cut", &[all]);
+    }
+}
+
+/// A commit older than the cleanup's margin replaces a row, then fails at its
+/// second table, and the cleanup forgets it between the cut check's copy of
+/// t's version root and its question about the row; its status slot then
+/// still says it was rolled back, or a later transaction took the slot over
+#[test]
+fn a_rollback_forgotten_within_a_cycle_leaves_the_row_it_replaced() {
+    for slot_taken in [false, true] {
+        forget_a_rollback_within_a_cycle(slot_taken);
+    }
+}
+
+fn forget_a_rollback_within_a_cycle(slot_taken: bool) {
+    const FORGOTTEN_AFTER: i64 = 20_000;
+    let live = Live::with_rows("normal");
+    exec(
+        &live.db,
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER UNIQUE)",
+    );
+    let writer = live.db.clone();
+    exec(&writer, "BEGIN");
+    exec(&writer, "UPDATE t SET n = 2000 WHERE id = 27");
+    exec(&writer, "INSERT INTO u VALUES (1, 5)");
+    let registry = live.db.engine().registry();
+    let next = registry.begin_transaction().0;
+    registry.abort_transaction(next);
+    registry.reserve_txn_ids_through(next + FORGOTTEN_AFTER);
+    exec(&live.db, "INSERT INTO u VALUES (2, 5)");
+
+    let (reached, arrived) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let (ended, end) = mpsc::channel();
+    let commit = move || {
+        // At u its versions of t are published
+        fp::after_table_wal_recorded(move || {
+            fp::after_table_wal_recorded(move || {
+                reached.send(()).unwrap();
+                let _ = released.recv();
+            });
+        });
+        ended.send(writer.execute("COMMIT", ()).is_err()).unwrap();
+    };
+    let forgotten = Arc::new(AtomicBool::new(false));
+    let (engine, done) = (Arc::clone(live.db.engine()), Arc::clone(&forgotten));
+    fp::after_catalog_copies_written(move || {
+        let commit = std::thread::spawn(commit);
+        (arrived.recv_timeout(Duration::from_secs(60))).expect("the commit reached u");
+        fp::after_cut_root("t", move || {
+            release.send(()).unwrap();
+            let failed = end.recv_timeout(Duration::from_secs(60)).unwrap();
+            assert!(failed, "the key is taken");
+            commit.join().unwrap();
+            assert!(engine.cleanup_old_transactions(Duration::ZERO) > 0);
+            if slot_taken {
+                let registry = engine.registry();
+                registry.reserve_txn_ids_through(next + 2 * FORGOTTEN_AFTER);
+                registry.abort_transaction(registry.begin_transaction().0);
+            }
+            done.store(true, Ordering::Release);
+        });
+    });
+    assert!(
+        !live.cycle(),
+        "slot taken: {slot_taken}, the row is only hot"
+    );
+    assert!(
+        forgotten.load(Ordering::Acquire),
+        "the cut check read no root of t"
+    );
+    live.copies("after")();
+    assert_a_state(&live, "full", "after", &[first_forty()]);
+    assert!(live.cycle(), "the row is sealed next");
+}
+
+/// The raw API may create a table under another name than its schema's
+#[test]
+fn a_hot_row_of_a_table_its_schema_names_otherwise_holds_the_cut() {
+    use stoolap::core::{DataType, SchemaBuilder};
+    use stoolap::storage::Engine;
+    for sync in MODES {
+        let live = Live::with_rows(sync);
+        let schema = SchemaBuilder::new("x")
+            .column("id", DataType::Integer, false, true)
+            .column("n", DataType::Integer, true, false)
+            .build();
+        let mut txn = live.db.engine().begin_transaction().unwrap();
+        txn.create_table("y", schema).unwrap();
+        txn.commit().unwrap();
+        assert!(live.cycle());
+        let reader = hold_rows_hot(&live.db);
+        exec(&live.db, "INSERT INTO y VALUES (1, 1)");
+        assert!(!live.cycle(), "sync={sync}: the row is only hot");
+        exec(&reader, "ROLLBACK");
+        assert!(live.cycle(), "sync={sync}: the reader ended");
+        assert_eq!(rows(&live.db, "y"), Rows::from([(1, 1)]));
     }
 }
 

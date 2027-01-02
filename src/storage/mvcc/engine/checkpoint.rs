@@ -128,7 +128,7 @@ impl MVCCEngine {
         }
         let checkpoint_lsn = match boundary.as_ref() {
             Some(taken) if self.covered(taken) => {
-                self.record_raised_counters(pm, &taken.copied)?;
+                self.record_raised_counters(pm, taken)?;
                 // What covers an older row may be a commit not yet synced
                 pm.sync_seen_commits()?;
                 taken.lsn
@@ -366,10 +366,11 @@ impl MVCCEngine {
     }
 
     /// Puts a new boundary in `kept`, which keeps its own when none can be
-    /// taken now
+    /// taken now, or when the log is empty: one at 0 would never be cut to
     fn take_boundary(&self, kept: &mut Option<Boundary>) -> Result<()> {
         if self.cut_allowed()
             && let Some(taken) = self.rerecord_ddl_to_wal()?
+            && taken.lsn > 0
         {
             *kept = Some(taken);
             #[cfg(feature = "test-failpoints")]
@@ -387,39 +388,38 @@ impl MVCCEngine {
             return false;
         }
         // A table created since holds no row from before the boundary
-        !(boundary.copied.counters.iter())
-            .filter_map(|(store, _)| store.upgrade())
-            .any(|store| {
+        !(boundary.copied.counters.iter().zip(&boundary.names)).any(|((store, _), name)| {
+            store.upgrade().is_some_and(|store| {
                 store.holds_row_from(boundary.committed, complete)
-                    && self.listed_schema(&store).is_some()
+                    && self.listed_schema(&store, name).is_some()
             })
+        })
     }
 
     /// The schema of `store`, with its table's name now; None once the table
-    /// was dropped
-    fn listed_schema(&self, store: &Arc<VersionStore>) -> Option<CompactArc<Schema>> {
-        // A rename changes the name in both under this lock
+    /// was dropped. `listed` is the name the boundary found it under
+    fn listed_schema(&self, store: &Arc<VersionStore>, listed: &str) -> Option<CompactArc<Schema>> {
+        // A rename gives the list and the schema one name under this lock
         let stores = self.version_stores.read();
         let schema = store.schema();
-        (stores.get(&schema.table_name_lower))
-            .is_some_and(|listed| Arc::ptr_eq(listed, store))
-            .then_some(schema)
+        let lists = |name: &str| stores.get(name).is_some_and(|s| Arc::ptr_eq(s, store));
+        (lists(&schema.table_name_lower) || lists(listed)).then_some(schema)
     }
 
     /// Records, in one synced unit, the id counter of each table that passed
     /// the one its copy carries: the row that raised it may be deleted, and
     /// its record before the boundary goes. Replay only raises a counter by it
-    fn record_raised_counters(&self, pm: &PersistenceManager, copied: &Settled) -> Result<()> {
+    fn record_raised_counters(&self, pm: &PersistenceManager, taken: &Boundary) -> Result<()> {
         // A statement that lowers a counter does so under the guard too
         let _ddl = self.ddl_guard();
-        let records: Vec<_> = (copied.counters.iter())
-            .filter_map(|(store, copy)| {
+        let records: Vec<_> = (taken.copied.counters.iter().zip(&taken.names))
+            .filter_map(|((store, copy), listed)| {
                 let store = store.upgrade()?;
                 let counter = store.get_auto_increment_counter();
                 if counter <= *copy {
                     return None;
                 }
-                let schema = self.listed_schema(&store)?;
+                let schema = self.listed_schema(&store, listed)?;
                 let name = &schema.table_name_lower;
                 let data = match counter.checked_add(1) {
                     Some(next) => id_counter_record(ALTER_AUTO_INCREMENT, name, next),
@@ -617,11 +617,9 @@ impl MVCCEngine {
                 .map(|(name, schema)| {
                     let mut data = Self::serialize_schema(schema);
                     let table_id = mgrs.get(name).and_then(|mgr| mgr.table_id());
-                    let counter = stores.get(name).map(|store| {
-                        let counter = store.get_auto_increment_counter();
-                        counters.push((Arc::downgrade(store), counter));
-                        counter
-                    });
+                    let store = stores.get(name);
+                    let counter = store.map(|store| store.get_auto_increment_counter());
+                    counters.push(store.map(Arc::downgrade).zip(counter));
                     write_catalog_trailer(&mut data, table_id, counter);
                     (schema.table_name.clone(), data)
                 })
@@ -703,12 +701,17 @@ impl MVCCEngine {
         pm.start_file_for_checkpoint()?;
         let before = pm.checkpoint_cut()?;
         let lsns = pm.record_catalog_copies(copies)?;
+        // The names were read in the order of the counters
+        let (counters, names) = (counters.into_iter().zip(table_names_for_indexes))
+            .filter_map(|(counter, name)| Some((counter?, name)))
+            .unzip();
         let boundary = Boundary {
             lsn: lsns.first().map_or(before, |&lsn| lsn.saturating_sub(1)),
             copied: Settled {
                 lsn: pm.current_lsn(),
                 counters,
             },
+            names,
             renames,
             // Read after the copies are written: a commit takes its sequence
             // before its first record

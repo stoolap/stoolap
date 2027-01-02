@@ -173,6 +173,9 @@ pub(super) struct Boundary {
     pub(super) lsn: u64,
     /// The LSN and the id counters the copies hold, once written
     pub(super) copied: Settled,
+    /// The name each table of `copied.counters` was listed under, in its
+    /// order: its schema may have another
+    pub(super) names: Vec<String>,
     /// The renames whose records lie before the copies
     pub(super) renames: u64,
     /// The last commit sequence given once the copies were written: a commit

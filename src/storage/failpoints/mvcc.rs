@@ -111,6 +111,25 @@ pub(crate) fn version_root_captured() {
     }
 }
 
+type CutRootHook = (String, Box<dyn FnOnce()>);
+
+thread_local! {
+    static CUT_ROOT_HOOK: RefCell<Option<CutRootHook>> = RefCell::new(None);
+}
+
+/// Run once on this thread when a checkpoint that asks whether `table` holds
+/// a row its cut must wait for has copied the version root it reads
+pub fn after_cut_root(table: &str, hook: impl FnOnce() + 'static) {
+    CUT_ROOT_HOOK.with(|slot| *slot.borrow_mut() = Some((table.to_string(), Box::new(hook))));
+}
+
+pub(crate) fn cut_root_captured(table: &str) {
+    let hook = CUT_ROOT_HOOK.with(|slot| slot.borrow_mut().take_if(|(name, _)| name == table));
+    if let Some((_, hook)) = hook {
+        hook();
+    }
+}
+
 thread_local! {
     static TRIM_LOCK_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
@@ -1691,6 +1710,7 @@ pub(super) fn reset() {
     PIN_WRITES_BEFORE_FAIL.with(|slot| slot.set(0));
     PIN_MANIFEST_FAILS.with(|slot| slot.set(false));
     VERSION_ROOT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    CUT_ROOT_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEXES_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
     RAW_PUBLICATION_RESERVED_HOOK.with(|slot| *slot.borrow_mut() = None);
     VERSIONED_TURN_HOOK.with(|slot| *slot.borrow_mut() = None);
