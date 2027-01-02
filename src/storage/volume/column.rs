@@ -862,6 +862,8 @@ pub struct ColumnBloomFilter {
     bits: Vec<u64>,
     /// Number of bits
     num_bits: usize,
+    #[cfg(target_pointer_width = "32")]
+    legacy_32: bool,
 }
 
 impl ColumnBloomFilter {
@@ -878,6 +880,8 @@ impl ColumnBloomFilter {
         Self {
             bits: vec![0u64; num_words],
             num_bits,
+            #[cfg(target_pointer_width = "32")]
+            legacy_32: false,
         }
     }
 
@@ -960,13 +964,17 @@ impl ColumnBloomFilter {
     /// multiple volumes to avoid redundant hashing of the same value.
     #[inline]
     pub fn might_contain_hash(&self, h: u64) -> bool {
-        self.probe_hash_bits::<{ cfg!(target_pointer_width = "32") }>(h)
+        #[cfg(target_pointer_width = "32")]
+        let legacy_32 = self.legacy_32;
+        #[cfg(not(target_pointer_width = "32"))]
+        let legacy_32 = false;
+        self.probe_hash_bits(h, legacy_32)
     }
 
     #[inline]
-    fn probe_hash_bits<const LEGACY_32: bool>(&self, h: u64) -> bool {
+    fn probe_hash_bits(&self, h: u64, legacy_32: bool) -> bool {
         self.contains_bits(Self::bit_positions(h, self.num_bits))
-            || (LEGACY_32 && self.contains_bits(Self::legacy_32_bit_positions(h, self.num_bits)))
+            || (legacy_32 && self.contains_bits(Self::legacy_32_bit_positions(h, self.num_bits)))
     }
 
     #[inline]
@@ -976,7 +984,7 @@ impl ColumnBloomFilter {
 
     /// Probe both rules for a legacy V4 filter, regardless of the reader's word size.
     pub(super) fn might_contain_hash_of_any_build(&self, h: u64) -> bool {
-        self.probe_hash_bits::<true>(h)
+        self.probe_hash_bits(h, true)
     }
 
     /// Compute bloom filter hash for a Value. Can be called once and reused
@@ -1040,7 +1048,15 @@ impl ColumnBloomFilter {
         Self {
             bits,
             num_bits: safe_num_bits,
+            #[cfg(target_pointer_width = "32")]
+            legacy_32: true,
         }
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    pub(super) fn with_legacy_32(mut self, legacy_32: bool) -> Self {
+        self.legacy_32 = legacy_32;
+        self
     }
 
     /// Stable FNV-1a hash that is deterministic across Rust versions.
@@ -1227,7 +1243,7 @@ mod tests {
     }
 
     #[test]
-    fn bloom_32_bit_reader_accepts_both_writer_rules() {
+    fn bloom_legacy_section_uses_the_reader_architecture() {
         let hash = ColumnBloomFilter::hash_value_static(&Value::Integer(0));
         let restored = |words: [u64; 2]| {
             let bytes: Vec<u8> = words.into_iter().flat_map(u64::to_le_bytes).collect();
@@ -1235,10 +1251,14 @@ mod tests {
         };
         let canonical = restored([(1 << 16) | (1 << 56), 1 << 12]);
         let legacy = restored([(1 << 36) | (1 << 20), 1 << 12]);
-        assert!(canonical.probe_hash_bits::<false>(hash));
-        assert!(canonical.probe_hash_bits::<true>(hash));
-        assert!(legacy.probe_hash_bits::<true>(hash));
-        assert!(!legacy.probe_hash_bits::<false>(hash));
+        assert!(canonical.might_contain_hash(hash));
+        assert!(legacy.might_contain_hash_of_any_build(hash));
+        assert_eq!(
+            legacy.might_contain_hash(hash),
+            cfg!(target_pointer_width = "32")
+        );
+        #[cfg(target_pointer_width = "32")]
+        assert!(!legacy.with_legacy_32(false).might_contain_hash(hash));
     }
 
     #[test]

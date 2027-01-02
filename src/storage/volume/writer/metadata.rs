@@ -159,6 +159,8 @@ pub(crate) struct BloomPlace {
     pub num_bits: usize,
     pub words: usize,
     pub crc: u32,
+    #[cfg(target_pointer_width = "32")]
+    pub legacy_32: bool,
 }
 
 impl VolumeBlooms {
@@ -173,17 +175,15 @@ impl VolumeBlooms {
         Self::of(filters.into_iter().map(BloomSlot::Resident).collect())
     }
 
-    /// The filters of `file`'s bloom section, given as (encoding, offset,
-    /// length), each read on its column's first probe; a file without the
-    /// section has none
+    /// The filters of `file`'s bloom section, each read on its column's first probe.
     pub(crate) fn from_section(
         file: &Arc<VolumeFile>,
-        section: Option<(u8, u64, u64)>,
+        section: Option<super::v5::RawSection>,
         cols: usize,
         read_at: &dyn Fn(&mut [u8], u64) -> std::io::Result<()>,
     ) -> std::io::Result<Self> {
         let places = match section {
-            Some((enc, at, len)) => super::format::v5_bloom_places(enc, at, len, cols, read_at)?,
+            Some(section) => super::format::v5_bloom_places(section, cols, read_at)?,
             None => (0..cols).map(|_| None).collect(),
         };
         Ok(Self::in_file(file, places))
@@ -327,6 +327,8 @@ impl VolumeBlooms {
             ));
         }
         let filter = super::column::ColumnBloomFilter::from_parts(place.num_bits, &bytes);
+        #[cfg(target_pointer_width = "32")]
+        let filter = filter.with_legacy_32(place.legacy_32);
         Ok(Some(loaded.get_or_init(|| filter)))
     }
 

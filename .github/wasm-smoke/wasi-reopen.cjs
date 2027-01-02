@@ -16,7 +16,7 @@
 // gives the database a secondary index, so closing it builds a side file),
 // closes it and opens it again. Then scans sealed rows beside hidden ids far
 // from theirs. A Rust panic surfaces as a wasm trap, which fails the run.
-// Also reads a database sealed by the native CLI.
+// Also reads native and legacy WASI volumes, and reopens a new WASI volume natively.
 // Usage: node wasi-reopen.cjs <stoolap.wasm> <native stoolap>
 
 const assert = require("node:assert/strict");
@@ -88,6 +88,31 @@ function exec(db, sql) {
   return new DataView(api.memory.buffer).getBigInt64(out, true);
 }
 
+function queryIntegers(db, sql) {
+  assert.equal(call(sql, () => api.stoolap_query(db, cstr(sql), out)), 0);
+  const rows = new DataView(api.memory.buffer).getUint32(out, true);
+  try {
+    const names = Array.from({ length: api.stoolap_rows_column_count(rows) },
+      (_, i) => readCstr(api.stoolap_rows_column_name(rows, i)));
+    const result = [];
+    let rc;
+    while ((rc = api.stoolap_rows_next(rows)) === 100) {
+      result.push(Object.fromEntries(names.map((name, i) => [name, api.stoolap_rows_column_int64(rows, i)])));
+    }
+    assert.equal(rc, 101, sql);
+    return result;
+  } finally {
+    api.stoolap_rows_close(rows);
+  }
+}
+
+function nativeQuery(name, sql) {
+  const output = execFileSync(process.argv[3], [
+    "--agent", "-d", `file://${path.join(hostDir, name)}`, "-e", sql,
+  ], { encoding: "utf8" });
+  return output.trim().split("\n").map((line) => JSON.parse(line)).find((row) => row.stmt === 1).rows;
+}
+
 let db = open();
 exec(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
 exec(db, "INSERT INTO t VALUES (1, 1)");
@@ -130,27 +155,39 @@ if (copied !== 10002n) {
 
 try {
   const nativeDir = path.join(hostDir, "native");
-  execFileSync(process.argv[3], [
-    "--agent", "-d", `file://${nativeDir}`, "-e",
-    `CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER);
+  nativeQuery("native", `CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER);
      CREATE INDEX t_k ON t(k);
-     INSERT INTO t VALUES (1, 0, 0);
-     INSERT INTO t SELECT value + 1, 1, 1 FROM generate_series(1, 9);
-     PRAGMA CHECKPOINT;`,
-  ]);
+     INSERT INTO t SELECT value + 1, ((value * 37) % 100) * 15, ((value * 37) % 100) * 15
+         FROM generate_series(0, 99);
+     PRAGMA CHECKPOINT;`);
   assert(sideFiles(nativeDir).length > 0, "the native CLI did not seal the indexed table");
 
   db = open("native");
-  for (const col of ["k", "v"]) {
-    const sql = `SELECT id FROM t WHERE ${col} = 0`;
-    assert.equal(call(sql, () => api.stoolap_query(db, cstr(sql), out)), 0);
-    const rows = new DataView(api.memory.buffer).getUint32(out, true);
-    assert.equal(api.stoolap_rows_next(rows), 100, `${sql}: expected id 1`);
-    assert.equal(api.stoolap_rows_column_int64(rows, 0), 1n);
-    assert.equal(api.stoolap_rows_next(rows), 101, `${sql}: expected only one row`);
-    api.stoolap_rows_close(rows);
-  }
+  const stats = "PRAGMA INDEX_READ_STATS";
+  const [before] = queryIntegers(db, stats);
+  assert.deepEqual(queryIntegers(db, "SELECT id FROM t WHERE k = 0"), [{ id: 1n }]);
+  const [after] = queryIntegers(db, stats);
+  assert(after.probes > before.probes, "indexed equality must probe the side file");
+  assert(after.candidates > before.candidates, "the side file must yield a candidate");
+  const scan = "SELECT id FROM t WHERE v = 0";
+  assert.deepEqual(queryIntegers(db, scan), [{ id: 1n }]);
   close(db);
+
+  fs.cpSync(path.join(__dirname, "../../tests/fixtures/wasi_bloom_legacy"),
+    path.join(hostDir, "legacy"), { recursive: true });
+  db = open("legacy");
+  assert.deepEqual(queryIntegers(db, scan), [{ id: 1n }], "legacy WASI Bloom positions");
+  close(db);
+
+  db = open("wasi");
+  exec(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+  exec(db, "INSERT INTO t VALUES (1, 0)");
+  exec(db, "INSERT INTO t SELECT value + 1, 1 FROM generate_series(1, 9)");
+  exec(db, "PRAGMA CHECKPOINT");
+  close(db);
+  assert(fs.readdirSync(path.join(hostDir, "wasi"), { recursive: true })
+    .some((name) => name.endsWith(".vol")), "WASI writer did not seal a volume");
+  assert.deepEqual(nativeQuery("wasi", scan), [[1]], "native read of a WASI volume");
 } finally {
   fs.rmSync(hostDir, { recursive: true, force: true });
 }
