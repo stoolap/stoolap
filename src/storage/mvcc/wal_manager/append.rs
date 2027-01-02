@@ -516,6 +516,7 @@ impl WALManager {
     /// memory. Full mode synced each before it took effect; the others write
     /// and sync what was appended so far, unless a sync already covered it
     pub(crate) fn sync_seen_commits(&self) -> Result<()> {
+        self.check_writable()?;
         let last = self.current_lsn.load(Ordering::Acquire);
         if self.sync_mode == SyncMode::Full || last <= self.synced_lsn.load(Ordering::Acquire) {
             return Ok(());
