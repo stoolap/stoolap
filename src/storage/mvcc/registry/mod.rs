@@ -704,11 +704,14 @@ impl TransactionRegistry {
     /// below `seq` is complete
     pub(crate) fn wait_complete_through(&self, seq: i64, timeout: std::time::Duration) {
         let deadline = crate::common::time_compat::Instant::now() + timeout;
-        // Single-threaded: no other commit can end while this one waits
-        while !cfg!(target_arch = "wasm32")
-            && self.safe_snapshot_cutoff() < seq
+        while self.safe_snapshot_cutoff() < seq
             && crate::common::time_compat::Instant::now() < deadline
         {
+            // Single-threaded: no other commit can end while this one waits
+            if cfg!(target_arch = "wasm32") {
+                break;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
