@@ -207,6 +207,8 @@ Each table gets a random 128-bit id when it is created, and its directory under 
 
 A table created by an earlier version has its directory named after the table. It gets an id, and its directory moves to the id's, at the first open that finds every row in the volume files and nothing but the checkpoint's copy of the catalog after them in the log, which is how a clean close leaves a database. No file is copied or rewritten apart from the manifest, and a crash during the move is finished by the next open. A database that was not closed cleanly opens with its directories as they were and moves at the open after its next clean close. Until a table has its id, `ALTER TABLE ... RENAME TO` refuses it with an error that says to close the database and open it again.
 
+32-bit writers use optional V5 section 12 for Bloom filters with 64-bit probe positions. The payload layout is the same as in section 9, which 64-bit writers still use. Earlier V5 readers skip the new section, so they read the rows without Bloom pruning. New readers reject a file that contains both Bloom sections.
+
 Volume files written before V5 (the V4 format, with one CRC32 over the whole file checked at open) remain readable. Compaction rewrites them as V5 in the background, one V4 volume per table in each cycle on top of its other work, so a database moves to V5 over its first cycles after the upgrade without a separate step. Manifests are written as version 9, which records the table's id; versions 6 to 8 remain readable. Earlier versions of Stoolap cannot read V5 files or version 9 manifests. Once this version has written a manifest, which its first `CREATE TABLE` or checkpoint does, an earlier version refuses to open the database with an error that names the manifest version. Copy the database directory before upgrading if you may need to go back.
 
 ### Secondary Index Side Files
@@ -226,7 +228,7 @@ A table rename moves side files with their volumes; DROP TABLE, TRUNCATE and com
 1. **Seal**: Move hot buffer rows into new immutable `.vol` files (per-table seal fence ensures DML consistency)
 2. **Fence**: Brief exclusive check that all hot buffers are empty, advance WAL checkpoint LSN
 3. **Re-record DDL**: Write DDL entries after checkpoint LSN so they survive WAL truncation. A crash before every manifest is durable replays them after the records below the new boundary, and a table copy finding its table already replayed leaves it, with its rows, as it is
-4. **Persist manifests**: Write `manifest.bin` per table (volume list, tombstones, checkpoint LSN) atomically via fsync-before-rename
+4. **Persist manifests**: Write `manifest.bin` per table (volume list, tombstones, checkpoint LSN) atomically via fsync-before-rename. In every sync mode the WAL is synced first through every commit the manifest names, so a power loss leaves a row with its old or its new value
 5. **WAL truncate**: Remove WAL entries before checkpoint LSN (only when all manifests are persisted)
 6. **Compact**: Merge sub-target, oversized, and tombstoned volumes into target-sized outputs. Runs inline for explicit `PRAGMA CHECKPOINT`, offloaded to a background thread for the periodic automatic cycle.
 

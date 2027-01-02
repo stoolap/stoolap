@@ -1754,6 +1754,25 @@ fn test_wal_rotation_preserves_data() {
 }
 
 #[test]
+fn only_a_mode_that_acknowledges_before_the_sync_syncs_what_was_seen() {
+    for (mode, syncs) in [
+        (SyncMode::None, true),
+        (SyncMode::Normal, true),
+        (SyncMode::Full, false),
+    ] {
+        let dir = tempdir().unwrap();
+        let wal = WALManager::new(dir.path().join("wal"), mode).unwrap();
+        // A row of a commit still on its way, which no reader has seen
+        let row = WALEntry::new(1, "t".into(), 1, WALOperationType::Insert, vec![1]);
+        let lsn = wal.append_entry(row).unwrap();
+        wal.sync_seen_commits().unwrap();
+        let synced = wal.synced_lsn.load(Ordering::Acquire);
+        assert_eq!(synced == lsn, syncs, "{mode:?}");
+        wal.close().unwrap();
+    }
+}
+
+#[test]
 fn test_wal_no_rotation_below_threshold() {
     let dir = tempdir().unwrap();
     let wal_path = dir.path().join("wal");

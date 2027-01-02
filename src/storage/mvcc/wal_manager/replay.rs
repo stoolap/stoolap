@@ -316,6 +316,9 @@ impl WALManager {
                     continue;
                 }
             };
+            // A process that was killed may have left it written, not synced,
+            // and a manifest written after the replay names its commits
+            Self::sync_replayed(&wal_path)?;
             let mut records = WalRecords::new(&mut file).map_err(|e| read_error(&wal_path, e))?;
             match &scanned.index {
                 Some(index) => {
@@ -398,7 +401,7 @@ impl WALManager {
         }
         self.current_lsn.fetch_max(last_lsn, Ordering::AcqRel);
         self.previous_lsn.fetch_max(last_lsn, Ordering::AcqRel);
-        // What the file holds at open is durable
+        // What the file holds is durable once the replay that follows synced it
         for done in [&self.written_lsn, &self.synced_lsn, &self.buffered_lsn] {
             done.fetch_max(last_lsn, Ordering::AcqRel);
         }

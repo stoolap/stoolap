@@ -1726,6 +1726,14 @@ pub(crate) const V5_STATS: u32 = 10;
 /// The locator: for a volume whose row ids do not ascend, the u32
 /// positions in row id order, stored raw and read on the first lookup
 pub(crate) const V5_LOCATOR: u32 = 11;
+/// Same layout as V5_BLOOMS, with only 64-bit probe positions.
+pub(crate) const V5_BLOOMS_64: u32 = 12;
+pub(crate) const V5_WRITTEN_BLOOMS: u32 = if cfg!(target_pointer_width = "32") {
+    V5_BLOOMS_64
+} else {
+    V5_BLOOMS
+};
+pub(crate) const V5_DEFERRED: &[u32] = &[V5_BLOOMS, V5_BLOOMS_64, V5_LOCATOR];
 
 /// Column entries (type, flags, extension, encoding, kind, data type,
 /// dictionary size, name length), then the names
@@ -1930,7 +1938,7 @@ pub(crate) fn v5_metadata_sections(
     for bf in filters.iter().flatten() {
         write_u64_le(&mut blooms, bf.bits())?;
     }
-    sections.push(section(V5_BLOOMS, false, 1, false, blooms));
+    sections.push(section(V5_WRITTEN_BLOOMS, false, 1, false, blooms));
 
     let mut stats = Vec::with_capacity(20 + col_count * 64);
     stats.extend_from_slice(&meta.stats.total_rows.to_le_bytes());
@@ -2248,16 +2256,31 @@ fn v5_dictionary(
     Ok(super::writer::SharedDict::text(ends, text))
 }
 
+/// A writer emits only one bloom section; two make the file ambiguous.
+pub(crate) fn v5_bloom_section(
+    deferred: &[(u32, u8, u64, u64, u32)],
+) -> io::Result<Option<super::v5::RawSection>> {
+    let mut blooms = deferred
+        .iter()
+        .filter(|s| matches!(s.0, V5_BLOOMS | V5_BLOOMS_64));
+    let first = blooms
+        .next()
+        .map(|&(kind, enc, at, len, _)| (kind, enc, at, len));
+    if blooms.next().is_some() {
+        return Err(invalid("multiple bloom sections"));
+    }
+    Ok(first)
+}
+
 /// Where each column's words lie in a V5 bloom section of `len` bytes at
 /// `at`: its header and entries read and checked, the words left in the
 /// file. None for a column the section has no filter for.
 pub(crate) fn v5_bloom_places(
-    enc: u8,
-    at: u64,
-    len: u64,
+    section: super::v5::RawSection,
     col_count: usize,
     read_at: &dyn Fn(&mut [u8], u64) -> io::Result<()>,
 ) -> io::Result<Vec<Option<super::writer::BloomPlace>>> {
+    let (_kind, enc, at, len) = section;
     let mut header = [0u8; V5_BLOOM_HEAD];
     if enc != 1 || len < V5_BLOOM_HEAD as u64 {
         return Err(invalid("bloom section"));
@@ -2305,6 +2328,8 @@ pub(crate) fn v5_bloom_places(
                 num_bits: usize::try_from(num_bits).map_err(|_| invalid("bloom size"))?,
                 words: words as usize,
                 crc,
+                #[cfg(target_pointer_width = "32")]
+                legacy_32: _kind == V5_BLOOMS,
             }))
         })
         .collect()

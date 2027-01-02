@@ -95,7 +95,7 @@ impl Fixture {
                 )
                 .unwrap();
         }
-        manager.persist().unwrap();
+        manager.persist(None).unwrap();
         Self {
             _dir: dir,
             dsn,

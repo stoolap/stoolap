@@ -324,7 +324,7 @@ fn test_persist_holds_its_mutex_from_capture_to_write() {
         let locked = hook_mgr.persisting.try_lock().is_none();
         hook_held.store(locked, std::sync::atomic::Ordering::SeqCst);
     });
-    mgr.persist_manifest_only().unwrap();
+    mgr.persist_manifest_only(None).unwrap();
     assert!(
         held.load(std::sync::atomic::Ordering::SeqCst),
         "the persist mutex was free between the capture and the write"
