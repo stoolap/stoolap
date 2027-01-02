@@ -18,6 +18,7 @@
 
 use std::path::Path;
 
+use stoolap::storage::volume::manifest::TableManifest;
 use stoolap::Database;
 
 type Row = Vec<Option<i64>>;
@@ -255,10 +256,11 @@ fn the_check_of_an_added_column_reads_the_rows_with_the_column_begun_there() {
     let manifest = (files(&dir.path().join("volumes")).into_iter())
         .find(|path| path.file_name().is_some_and(|name| name == "manifest.bin"))
         .unwrap();
-    let kept = std::fs::read(manifest).unwrap();
+    let kept = TableManifest::read_from_disk(&manifest).unwrap().manifest;
     assert!(
-        !kept.windows(3).any(|bytes| bytes == b"\0+a"),
-        "the refused column left its beginning in the manifest"
+        !(kept.dropped_columns.iter()).any(|(name, _)| name.as_str() == "\0+a"),
+        "the refused column left its beginning in the manifest: {:?}",
+        kept.dropped_columns
     );
 
     db.execute(
