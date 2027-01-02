@@ -69,10 +69,6 @@ pub struct VolumeMeta {
     /// nanoseconds that may lie outside the stored words' window: their
     /// bloom filter and side file keys are not stored words
     pub legacy_timestamps: Vec<usize>,
-    /// Whether the volume's bounds and statistics are those of the cells it
-    /// holds. Not known of a V4 file: v0.4.2 and earlier stored a value of
-    /// another type than its column's as zero and counted it as it came
-    pub bounds_of_cells: bool,
 }
 
 /// The locator section of a V5 file: its offset, its length and its CRC
@@ -422,6 +418,9 @@ impl VolumeMeta {
         let (Some(nans), Some(stats)) = (self.nan_count(col), self.stats.columns.get(col)) else {
             return false;
         };
+        if stats.min.is_null() && stats.unbounded() {
+            return false;
+        }
         let (int_part, float_part) = stats.sum_parts();
         let infinite = |v: &Value| matches!(v, Value::Float(f) if f.is_infinite());
         let non_finite = infinite(&stats.min) || infinite(&stats.max);
@@ -441,31 +440,33 @@ impl VolumeMeta {
     /// NULL; None when the stats do not cover the column
     #[inline]
     pub(crate) fn stats_min(&self, col: usize) -> Option<Option<&Value>> {
-        let (nans, least) = (self.nan_count(col)?, &self.stats.columns.get(col)?.min);
+        let (nans, stats) = (self.nan_count(col)?, self.stats.columns.get(col)?);
         // The stats leave NaN out; it is the minimum only alone
-        Some(match least.is_null() {
-            false => Some(least),
-            true => (nans > 0).then_some(&NAN),
-        })
+        match stats.min.is_null() {
+            false => Some(Some(&stats.min)),
+            true if stats.unbounded() => None,
+            true => Some((nans > 0).then_some(&NAN)),
+        }
     }
 
     /// [`Self::stats_min`] for the greatest cell
     #[inline]
     pub(crate) fn stats_max(&self, col: usize) -> Option<Option<&Value>> {
-        let (nans, greatest) = (self.nan_count(col)?, &self.stats.columns.get(col)?.max);
+        let (nans, stats) = (self.nan_count(col)?, self.stats.columns.get(col)?);
         // The stats leave NaN out; any NaN is the maximum
-        Some(match nans > 0 {
-            true => Some(&NAN),
-            false => (!greatest.is_null()).then_some(greatest),
-        })
+        match stats.max.is_null() {
+            _ if nans > 0 => Some(Some(&NAN)),
+            false => Some(Some(&stats.max)),
+            true if stats.unbounded() => None,
+            true => Some(None),
+        }
     }
 
     /// Whether the volume's zone map shows that every row passes
-    /// `col op value`, see [`ZoneMap::all_pass`]; never when its bounds may
-    /// not be those of its cells, nor of a time column in the older form
+    /// `col op value`, see [`ZoneMap::all_pass`]; never of a time column in
+    /// the older form
     pub(crate) fn all_pass(&self, col: usize, op: Operator, value: &Value) -> bool {
-        self.bounds_of_cells
-            && !self.legacy_timestamps.contains(&col)
+        !self.legacy_timestamps.contains(&col)
             && self
                 .zone_maps
                 .get(col)

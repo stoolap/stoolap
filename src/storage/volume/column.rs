@@ -960,6 +960,18 @@ impl ColumnBloomFilter {
         true
     }
 
+    /// [`Self::might_contain_hash`] for a filter of a build of either word
+    /// size: `insert_hash` places the bits in the word of the build it runs in
+    pub(super) fn might_contain_hash_of_any_build(&self, h: u64) -> bool {
+        let (low, high) = (h as u32, (h >> 32) as u32);
+        let set = |place: u64| {
+            let bit = (place % self.num_bits as u64) as usize;
+            self.bits[bit / 64] & (1u64 << (bit % 64)) != 0
+        };
+        (0..3).all(|i| set(h.wrapping_add(i * u64::from(high))))
+            || (0..3).all(|i| set(u64::from(low.wrapping_add(high.wrapping_mul(i)))))
+    }
+
     /// Compute bloom filter hash for a Value. Can be called once and reused
     /// across multiple volumes via `might_contain_hash`.
     pub fn hash_value_static(value: &Value) -> u64 {
@@ -1088,6 +1100,13 @@ impl ColumnBloomFilter {
 /// is greater than every number and equal to NaN, so it meets `>=` always and
 /// `<=` or `=` only against a NaN
 impl ZoneMap {
+    /// Whether rows that are not NULL have no bound here: NaN cells, an
+    /// extension type's, or a V4 volume's whose bounds are not its cells'
+    #[cold]
+    pub(crate) fn unbounded(&self) -> bool {
+        self.min.is_null() && self.null_count < self.row_count
+    }
+
     /// Whether a TIMESTAMP bound of the zone has a stored word outside the
     /// nanosecond window, so not every word of its cells is nanoseconds
     pub(crate) fn has_far_timestamp(&self) -> bool {
@@ -1106,7 +1125,7 @@ impl ZoneMap {
             return true;
         }
         if self.max.is_null() {
-            return false; // all nulls
+            return self.unbounded();
         }
         // max >= value means some rows might match
         self.max
@@ -1122,7 +1141,7 @@ impl ZoneMap {
             return true;
         }
         if self.min.is_null() {
-            return false;
+            return self.unbounded();
         }
         self.min
             .compare(value)
@@ -1137,7 +1156,7 @@ impl ZoneMap {
             return true;
         }
         if self.min.is_null() {
-            return false;
+            return self.unbounded();
         }
         let above_min = self
             .min
@@ -1449,5 +1468,22 @@ mod tests {
         assert!(zm.may_contain_lte(&nan, true));
         assert!(!zm.may_contain_lte(&Value::Float(0.5), true));
         assert!(!zm.may_contain_eq(&Value::Float(5.0), true));
+    }
+
+    #[test]
+    fn a_zone_without_bounds_rules_out_only_a_volume_of_nulls() {
+        let value = Value::Integer(5);
+        for (null_count, may) in [(3, false), (2, true)] {
+            let zone = ZoneMap {
+                min: Value::Null(DataType::Integer),
+                max: Value::Null(DataType::Integer),
+                null_count,
+                row_count: 3,
+            };
+            assert_eq!(zone.may_contain_gte(&value, false), may);
+            assert_eq!(zone.may_contain_lte(&value, false), may);
+            assert_eq!(zone.may_contain_eq(&value, false), may);
+            assert!(!zone.all_pass(Operator::Gte, &value, false));
+        }
     }
 }

@@ -169,7 +169,7 @@ fn a_zone_proves_a_condition_exactly_when_each_of_its_rows_passes() {
 }
 
 #[test]
-fn bounds_prove_nothing_of_another_type_a_v4_file_or_a_time_in_the_older_form() {
+fn bounds_prove_nothing_of_another_type_a_zero_in_a_v4_file_or_a_time_in_the_older_form() {
     let integers = ColumnData::Int64 {
         values: vec![1, 2],
         nulls: vec![false, false],
@@ -184,8 +184,8 @@ fn bounds_prove_nothing_of_another_type_a_v4_file_or_a_time_in_the_older_form() 
         .build();
     let time = |text| Value::Timestamp(crate::core::parse_timestamp(text).unwrap());
     let mut builder = VolumeBuilder::with_capacity(&schema, 1);
-    let row = vec![Value::Integer(1), time("2024-01-01 00:00:00")];
-    builder.add_row(1, &Row::from_values(row));
+    let row = vec![Value::Integer(0), time("2024-01-01 00:00:00")];
+    builder.add_row(0, &Row::from_values(row));
     let vol = builder.finish().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let older = super::super::io::write_volume_to_disk_v4(dir.path(), "t", 1, &vol).unwrap();
@@ -193,12 +193,12 @@ fn bounds_prove_nothing_of_another_type_a_v4_file_or_a_time_in_the_older_form() 
     let later = time("2025-01-01 00:00:00");
     assert!(vol.meta.all_pass(1, Operator::Lte, &later));
     assert!(!older.meta.all_pass(1, Operator::Lte, &later));
-    assert!(!older.meta.all_pass(0, Operator::Gte, &Value::Integer(1)));
+    assert!(!older.meta.all_pass(0, Operator::Gte, &Value::Integer(0)));
     // A V5 file may hold times in the older form too: its other columns prove
     let mut marked = (*vol.meta).clone();
     marked.legacy_timestamps = vec![1];
     assert!(!marked.all_pass(1, Operator::Lte, &later));
-    assert!(marked.all_pass(0, Operator::Gte, &Value::Integer(1)));
+    assert!(marked.all_pass(0, Operator::Gte, &Value::Integer(0)));
 }
 
 #[test]

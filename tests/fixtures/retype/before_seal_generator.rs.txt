@@ -12,31 +12,48 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Writes the retyped_before_seal fixture with release v0.4.2, which seals
-//! a hot row's value of the old type as zero and its bounds and statistics
-//! from the value. usage: retyped_before_seal <out dir>
+//! Writes the retyped_before_seal and nan_before_seal fixtures with release
+//! v0.4.2, which seals a hot row's value of the old type as zero and its
+//! bounds and statistics from the value. usage: retyped_before_seal <out dir>
 
 use stoolap::Database;
 
 fn main() {
     let out = std::path::PathBuf::from(std::env::args().nth(1).unwrap());
-    let dir = out.join("retyped_before_seal");
+    write(
+        &out.join("retyped_before_seal"),
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
+            "INSERT INTO t VALUES (1, 7)",
+            "ALTER TABLE t MODIFY COLUMN x FLOAT",
+            "INSERT INTO t VALUES (2, 6.5), (3, 8.5)",
+            "CREATE TABLE f (id INTEGER PRIMARY KEY, x FLOAT)",
+            "INSERT INTO f VALUES (1, 7.5)",
+            "ALTER TABLE f MODIFY COLUMN x INTEGER",
+            "INSERT INTO f VALUES (2, 6), (3, 8)",
+            "PRAGMA CHECKPOINT",
+        ],
+    );
+    write(
+        &out.join("nan_before_seal"),
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x FLOAT)",
+            "INSERT INTO t VALUES (1, CAST('NaN' AS FLOAT))",
+            "ALTER TABLE t MODIFY COLUMN x INTEGER",
+            "CREATE TABLE f (id INTEGER PRIMARY KEY, x FLOAT)",
+            "INSERT INTO f VALUES (1, CAST('NaN' AS FLOAT))",
+            "PRAGMA CHECKPOINT",
+        ],
+    );
+}
+
+fn write(dir: &std::path::Path, statements: &[&str]) {
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=3600&compact_threshold=1000",
         dir.display()
     ))
     .unwrap();
-    for sql in [
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
-        "INSERT INTO t VALUES (1, 7)",
-        "ALTER TABLE t MODIFY COLUMN x FLOAT",
-        "INSERT INTO t VALUES (2, 6.5), (3, 8.5)",
-        "CREATE TABLE f (id INTEGER PRIMARY KEY, x FLOAT)",
-        "INSERT INTO f VALUES (1, 7.5)",
-        "ALTER TABLE f MODIFY COLUMN x INTEGER",
-        "INSERT INTO f VALUES (2, 6), (3, 8)",
-        "PRAGMA CHECKPOINT",
-    ] {
+    for sql in statements {
         db.execute(sql, ()).unwrap();
     }
     db.close().unwrap();

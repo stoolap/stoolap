@@ -85,6 +85,14 @@ statistics from the value.
     COLUMN x INTEGER, rows (2, 6) and (3, 8); each table sealed into one V4
     volume, closed. The cells of row 1 hold 0, the bounds and sums 7 and 7.5.
 
+nan_before_seal comes from the same release and program, from a run after
+step 14 was added, whose other output was not kept.
+
+14. nan_before_seal: t (x FLOAT) with row (1, NaN), MODIFY COLUMN x INTEGER;
+    f (x FLOAT) with row (1, NaN); each table sealed into one V4 volume,
+    closed. The cell of t holds 0, that of f NaN; the statistics of both
+    count no value.
+
 SHA-256 of every file:
 
 42a9d1b7dd9c2de29ca18704a2776fe0b563d00693dd6cc31663e91ff1a46938  colliding_volumes/volumes/t/manifest.bin
@@ -136,3 +144,9 @@ cce2c440f10a27fa60c4ef29ee75a95aefba252261af220a1db589363622c711  name_dropped_a
 512e7f74a42d8a547b24830ba46240a293a58f752c6ee579ce16651465088eb4  retyped_before_seal/volumes/t/vol_000663f4069b7247.vol
 065f666ef658cda3cf5a72cd60f41cda577af13c82cd083236a7b0e0b7c6dadd  retyped_before_seal/wal/checkpoint.meta
 4eec2ab240625772790d372d76f04ef08161e519c61b22c9b3d94bd0dc2609d8  retyped_before_seal/wal/wal_00000001-20261231-203954-lsn-22.log
+7ccb2772f243f7a7865e4e498c62603b4740350b19df8b2cd43aa577a4ae4e6c  nan_before_seal/volumes/f/manifest.bin
+4c225cf0ce285d8806cbe25e14b624ea247f2fbcc93dd11e5dc9f08cef426091  nan_before_seal/volumes/f/vol_0006640734d5ff29.vol
+b47a9a1258a40850522563a1e1515b36abe883d8646633101826f25675917239  nan_before_seal/volumes/t/manifest.bin
+04485d07df470e417610b8cd6335c383feaa1bd15d2ab69962461fd220ffecf2  nan_before_seal/volumes/t/vol_0006640734d602bd.vol
+5d492679a15a6c9bf1a82e06043b792bfa0a09648cfb33c76189476e7579b76d  nan_before_seal/wal/checkpoint.meta
+1edc5150058db95e410be2064a9cd903ab3132a4305507752d4b56948f4eb6ff  nan_before_seal/wal/wal_00000001-20270101-193254-lsn-14.log
