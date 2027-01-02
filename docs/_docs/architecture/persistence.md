@@ -490,6 +490,8 @@ For backups:
 2. Copy the entire database directory while the database is idle
 3. For hot backups, use filesystem snapshots (ZFS, LVM)
 
+If a WAL write or sync failure leaves the WAL unusable, `PRAGMA SNAPSHOT` and `PRAGMA RESTORE` refuse to proceed. Reopen the database before retrying. A snapshot refused for this reason does not replace any existing backup.
+
 ## Directory Structure
 
 A persistent database creates this directory structure:

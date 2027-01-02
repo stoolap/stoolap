@@ -762,6 +762,7 @@ impl MVCCEngine {
         let _checkpoint_guard = self.checkpoint_mutex.lock();
         // No column, index or view change starts until ddl.bin is written
         let _ddl = self.ddl_guard();
+        pm.check_wal_writable()?;
 
         // Wait for all in-flight commits to complete before capturing state.
         // The commit path is: start_commit (alloc seq) → commit_all_tables
@@ -1606,6 +1607,12 @@ impl MVCCEngine {
             }
         };
 
+        let ddl = self.ddl_guard();
+        if let Err(error) = pm.check_wal_writable() {
+            self.registry.start_accepting_transactions();
+            return Err(error);
+        }
+
         // Fallback: if no DDL file (latest restore only), save current indexes from memory
         let saved_indexes: Vec<(String, super::persistence::IndexMetadata)> = if ddl_data.is_some()
         {
@@ -1689,6 +1696,7 @@ impl MVCCEngine {
             let mut fk_cache = self.fk_reverse_cache.write();
             *fk_cache = (u64::MAX, crate::common::StringMap::default());
         }
+        drop(ddl);
 
         // === Load snapshot data ===
         let mut total_tables = 0u32;
