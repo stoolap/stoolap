@@ -189,7 +189,7 @@ fn assert_both_copies(sealed: &Sealed, sync: &str, what: &str) {
 fn a_row_updated_between_the_log_sync_and_the_manifest_survives() {
     let sealed = Sealed::new("normal");
     let writer = sealed.db.clone();
-    fp::after_catalog_copies_written(move || exec(&writer, "UPDATE t SET n = 0 WHERE id = 7"));
+    fp::after_checkpoint_managers_taken(move || exec(&writer, "UPDATE t SET n = 0 WHERE id = 7"));
     fp::after_checkpoint_manifests_persisted(sealed.copies());
     exec(&sealed.db, "PRAGMA CHECKPOINT");
     assert_eq!(
@@ -218,7 +218,7 @@ fn a_commit_a_checkpoint_manifest_names_is_whole() {
             if cut {
                 fp::after_checkpoint_cut_taken(move || write(&writer));
             } else {
-                fp::after_catalog_copies_written(move || write(&writer));
+                fp::after_checkpoint_managers_taken(move || write(&writer));
             }
             fp::after_checkpoint_manifests_persisted(sealed.copies());
             exec(&sealed.db, "PRAGMA CHECKPOINT");

@@ -131,14 +131,13 @@ impl MVCCEngine {
                         .unwrap_or(0);
                     let elapsed_nanos = now.saturating_sub(last);
                     let interval_nanos = current_checkpoint_interval.as_nanos() as i64;
-                    if requested
-                        || (!current_checkpoint_interval.is_zero()
-                            && elapsed_nanos >= interval_nanos)
-                    {
-                        // Call checkpoint_cycle_inner directly (not
+                    let due =
+                        !current_checkpoint_interval.is_zero() && elapsed_nanos >= interval_nanos;
+                    if requested || due {
+                        // Call run_checkpoint_cycle directly (not
                         // checkpoint_cycle) so compaction is spawned on
                         // a separate thread instead of running synchronously.
-                        match engine.checkpoint_cycle_inner(false) {
+                        match engine.run_checkpoint_cycle(false, due) {
                             Ok(()) => {
                                 // Eviction runs inside spawn_compaction, AFTER
                                 // compaction finishes. Running them in the same

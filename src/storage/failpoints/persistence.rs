@@ -268,8 +268,8 @@ pub(crate) fn checkpoint_manifests_persisted() {
     }
 }
 
-/// Run once on this thread when its next checkpoint took the cut it will
-/// publish, with the seal fence let go
+/// Run once on this thread when its next checkpoint decided to cut, before
+/// it writes any manifest
 pub fn after_checkpoint_cut_taken(hook: impl FnOnce() + 'static) {
     CHECKPOINT_CUT_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
@@ -313,7 +313,7 @@ pub(crate) fn catalog_copies_taken() {
 }
 
 /// Run once on this thread when its next checkpoint wrote the catalog
-/// copies and let the DDL guard go, before it takes the seal fence
+/// copies and let the DDL guard go, before it seals
 pub fn after_catalog_copies_written(hook: impl FnOnce() + 'static) {
     CATALOG_COPIES_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }

@@ -28,6 +28,17 @@ pub(super) const ALTER_AUTO_INCREMENT: u8 = 7;
 /// lowers the counter, holding the counter it set
 pub(super) const ALTER_AUTO_INCREMENT_SET: u8 = 8;
 
+/// An ALTER TABLE ... AUTO_INCREMENT record: the operation byte, the table's
+/// name after its length, and the next id or the counter `operation` holds
+pub(super) fn id_counter_record(operation: u8, table_name: &str, value: i64) -> Vec<u8> {
+    let mut data = Vec::with_capacity(11 + table_name.len());
+    data.push(operation);
+    data.extend_from_slice(&(table_name.len() as u16).to_le_bytes());
+    data.extend_from_slice(table_name.as_bytes());
+    data.extend_from_slice(&value.to_le_bytes());
+    data
+}
+
 /// The new name a RENAME TO record gives its table: the record holds the
 /// operation byte, then the old name and the new one, each after its length
 fn renamed_to(data: &[u8]) -> Option<String> {
@@ -154,8 +165,20 @@ pub(super) struct Settled {
     pub(super) counters: Vec<(std::sync::Weak<VersionStore>, i64)>,
 }
 
-/// Each table's store with the id counter a checkpoint's copy carries
-pub(super) type CopiedCounters = Vec<(Arc<VersionStore>, i64)>;
+/// A place in the log a checkpoint may cut it at, behind catalog copies.
+/// Taken before the seal, and kept over the cycles until one cuts to it
+pub(super) struct Boundary {
+    /// The LSN just before the copies, from which a recovery replays them
+    /// ahead of every later record
+    pub(super) lsn: u64,
+    /// The LSN and the id counters the copies hold, once written
+    pub(super) copied: Settled,
+    /// The renames whose records lie before the copies
+    pub(super) renames: u64,
+    /// The last commit sequence given once the copies were written: a commit
+    /// with a later one has every record after them
+    pub(super) committed: i64,
+}
 
 impl ReplayLog {
     /// A catalog record or a drop of `table_name` settles every rename that

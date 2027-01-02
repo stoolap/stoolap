@@ -103,7 +103,7 @@ WAL files are stored in the database directory:
     ...
 ```
 
-Old WAL files are automatically cleaned up after successful checkpoints when all hot data has been sealed into volumes.
+Old WAL files are automatically cleaned up by a checkpoint once every row committed before its boundary is in a volume. Writers may go on meanwhile: their rows stay in the WAL behind the boundary.
 
 ## Cold Volumes (Immutable Segments)
 
@@ -223,11 +223,11 @@ A table rename moves side files with their volumes; DROP TABLE, TRUNCATE and com
 
 `PRAGMA CHECKPOINT` (and the periodic background cycle) executes:
 
-1. **Seal**: Move hot buffer rows into new immutable `.vol` files (per-table seal fence ensures DML consistency)
-2. **Fence**: Brief exclusive check that all hot buffers are empty, advance WAL checkpoint LSN
-3. **Re-record DDL**: Write DDL entries after checkpoint LSN so they survive WAL truncation. A crash before every manifest is durable replays them after the records below the new boundary, and a table copy finding its table already replayed leaves it, with its rows, as it is
+1. **Take the boundary**: Write copies of the DDL entries into a new WAL file and sync it. The LSN before them is the boundary, and the last commit sequence given by then says which commits are older. A crash before every manifest is durable replays the copies after the records below the boundary, and a table copy finding its table already replayed leaves it, with its rows, as it is
+2. **Seal**: Move hot buffer rows into new immutable `.vol` files (per-table seal fence ensures DML consistency)
+3. **Ask for the cut**: The WAL may go up to the boundary once every older commit has finished and none of its rows is only in the hot buffer. No writer waits for this. If the answer is no, the boundary is kept and later cycles try it again without writing new copies; `PRAGMA CHECKPOINT` always takes a new one
 4. **Persist manifests**: Write `manifest.bin` per table (volume list, tombstones, checkpoint LSN) atomically via fsync-before-rename. In every sync mode the WAL is synced first through every commit the manifest names, so a power loss leaves a row with its old or its new value
-5. **WAL truncate**: Remove WAL entries before checkpoint LSN (only when all manifests are persisted)
+5. **WAL truncate**: Remove WAL entries before the boundary (only when step 3 allowed it and all manifests are persisted)
 6. **Compact**: Merge sub-target, oversized, and tombstoned volumes into target-sized outputs. Runs inline for explicit `PRAGMA CHECKPOINT`, offloaded to a background thread for the periodic automatic cycle.
 
 ### Constraints and DML

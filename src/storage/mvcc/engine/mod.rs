@@ -86,7 +86,7 @@ use indexes::populate_hnsw_from_volumes;
 pub use indexes::BackfillReport;
 pub use maintenance::CleanupHandle;
 use recovery::{
-    read_catalog_trailer, write_catalog_trailer, CopiedCounters, ReplayLog, Settled,
+    id_counter_record, read_catalog_trailer, write_catalog_trailer, Boundary, ReplayLog, Settled,
     ALTER_AUTO_INCREMENT, ALTER_AUTO_INCREMENT_SET, ALTER_MODIFY_COLUMN, ALTER_RENAME_TABLE,
 };
 pub use retype::{ColumnTypeChange, RowJudge};
@@ -256,6 +256,9 @@ pub struct MVCCEngine {
     /// What the files last held in full, None before any; a close that
     /// finds it unchanged has nothing to checkpoint
     settled: Mutex<Option<Settled>>,
+    /// The boundary of a cycle that could not cut to it yet, for the next
+    /// ones to try; taken and put back under `checkpoint_mutex`
+    kept_boundary: Mutex<Option<Boundary>>,
     /// Hot size limits and the seal request they raise, shared with commits
     hot_limits: Arc<HotLimits>,
     /// Prevents concurrent checkpoint cycles (background thread vs PRAGMA SNAPSHOT).
@@ -266,9 +269,8 @@ pub struct MVCCEngine {
     /// once the first is done, not once it has begun, and an open never
     /// meets the lock and the log of a close still running
     close_serial: Mutex<()>,
-    /// Seal fence: commits acquire READ (shared, ~5ns), micro-seal acquires WRITE
-    /// (exclusive, brief ~100ms) to create a quiet moment where all_hot_empty can
-    /// be true. This enables WAL truncation under continuous writes.
+    /// Seal fence: commits acquire READ (shared, ~5ns); a close acquires WRITE
+    /// once, to see whether the files hold every change with none in flight.
     seal_fence: Arc<parking_lot::RwLock<()>>,
     /// Volume loads whose rows are in the log ahead of their commit marker:
     /// a checkpoint cuts the log only while there is none
@@ -592,12 +594,7 @@ impl Engine for MVCCEngine {
     }
 
     fn record_alter_table_auto_increment(&self, table_name: &str, next: i64) -> Result<()> {
-        // Serialize: operation_type(1) + table_name_len(2) + table_name + next(8)
-        let mut data = Vec::with_capacity(11 + table_name.len());
-        data.push(ALTER_AUTO_INCREMENT);
-        data.extend_from_slice(&(table_name.len() as u16).to_le_bytes());
-        data.extend_from_slice(table_name.as_bytes());
-        data.extend_from_slice(&next.to_le_bytes());
+        let data = id_counter_record(ALTER_AUTO_INCREMENT, table_name, next);
         self.record_ddl(table_name, WALOperationType::AlterTable, &data)
     }
 

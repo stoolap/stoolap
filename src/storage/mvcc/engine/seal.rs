@@ -44,6 +44,13 @@ impl MVCCEngine {
         self.checkpoint_cycle_inner(false)
     }
 
+    /// The same cycle as a commit asks for it once a table is over its hot
+    /// limits, the interval since the last cut not yet over
+    #[cfg(feature = "test-failpoints")]
+    pub fn requested_checkpoint_for_test(&self) -> Result<()> {
+        self.run_checkpoint_cycle(false, false)
+    }
+
     /// Publishes `rows` of `table` as one volume born by a commit of its
     /// own, the table's publication held: the commit completes, and the
     /// hold goes, when the returned stage is completed

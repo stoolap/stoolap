@@ -298,7 +298,7 @@ The checkpoint cycle performs these steps in order:
 
 1. **Seal**: Move eligible hot buffer rows to immutable cold volumes (.vol files)
 2. **Persist**: Write manifests (volume list, tombstones, checkpoint LSN) to disk
-3. **WAL truncate**: Remove WAL entries before checkpoint LSN (only when all hot data is sealed)
+3. **WAL truncate**: Remove the WAL entries from before the checkpoint began, once every row committed by then is in a volume. Rows committed during the checkpoint stay in the WAL
 4. **Compact**: Merge sub-target, oversized, and tombstoned volumes into target-sized outputs
 
 If a manifest cannot be written, the other tables' manifests are still written, the WAL is kept whole, no compaction runs, and the command returns the error. Nothing is lost; the next checkpoint writes the manifest again.

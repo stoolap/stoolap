@@ -1193,7 +1193,7 @@ fn rows_committed_while_the_truncation_prepares_its_file_survive() {
         .unwrap();
 
     // Between the new file's creation and the swap, two rows commit: they
-    // land in the old file above the boundary and nothing copies them
+    // land in the old file, nothing copies them, and the seal takes them
     let landed = std::sync::Arc::new(AtomicBool::new(false));
     let seen = std::sync::Arc::clone(&landed);
     let writer = db.clone();
@@ -1207,7 +1207,7 @@ fn rows_committed_while_the_truncation_prepares_its_file_survive() {
         landed.load(Ordering::Acquire),
         "the commits must not wait on the truncation"
     );
-    assert_eq!(wal_file_sizes(dir.path()).len(), 2);
+    assert_eq!(wal_file_sizes(dir.path()).len(), 1, "the old file is gone");
 
     let _ = db.close();
     let db = Database::open(&dsn).expect("reopen");

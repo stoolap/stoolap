@@ -45,6 +45,13 @@ impl MVCCEngine {
     }
 
     pub(super) fn checkpoint_cycle_inner(&self, force: bool) -> Result<()> {
+        self.run_checkpoint_cycle(force, true)
+    }
+
+    /// [`Self::checkpoint_cycle_inner`], `due` when the interval since the
+    /// last cut is over. A cycle only asked to seal is not: it takes no new
+    /// boundary while rows stay hot, but tries one kept from before
+    pub(super) fn run_checkpoint_cycle(&self, force: bool, due: bool) -> Result<()> {
         let Some(pm) = self
             .persistence
             .as_ref()
@@ -59,6 +66,20 @@ impl MVCCEngine {
         let _checkpoint_guard = self.checkpoint_mutex.lock();
         self.retire_volume_births();
 
+        // Taken before the seal, which then moves every row committed by it
+        // while the rows of later commits stay in the log behind it. It is
+        // left in place until a cut, so a cycle refused over and over does
+        // not start a log file each time
+        let mut boundary = self.kept_boundary.lock();
+        let mut copied = Ok(());
+        if force || (due && boundary.is_none()) {
+            copied = self.take_boundary(&mut boundary);
+            // The commits in flight end before the seal looks for their rows
+            if let (true, Some(taken)) = (force, boundary.as_ref()) {
+                (self.registry).wait_complete_through(taken.committed, SEAL_FENCE_WAIT);
+            }
+        }
+
         // Step 1: Seal hot rows into frozen volumes (the actual checkpoint).
         // Sealed rows are written to .vol files and removed from the hot buffer.
         // When force=true, bypass thresholds so ALL hot rows are sealed.
@@ -72,10 +93,9 @@ impl MVCCEngine {
         if force {
             self.force_seal_all.store(false, Ordering::Release);
         }
-        // Step 2: Force-seal any remaining small tables so all hot buffers
-        // are empty. The first seal pass (Step 1) uses incremental thresholds
-        // and may leave small tables (metrics, logs, etc.) unsealed. Without
-        // draining them, all_hot_empty is never true and WAL never truncates.
+        // Step 2: Force-seal any remaining small tables. The first seal pass
+        // (Step 1) uses incremental thresholds and may leave small tables
+        // (metrics, logs, etc.) unsealed, whose rows would hold the cut back.
         let all_hot_empty = {
             let stores = self.version_stores.read();
             stores
@@ -98,45 +118,27 @@ impl MVCCEngine {
         }
         seal_result?;
 
-        // Step 3: the catalog copies go into the WAL, one sync making them
-        // and every record before them durable. The boundary is the LSN just
-        // before them, so a recovery knows every table before any record
-        // that names it. A failure leaves the boundary where it was.
-        // The renames are counted under the DDL guard a rename holds through
-        // its record, so every one counted lies before the boundary
-        let renames_before = {
-            let _ddl = self.ddl_guard();
-            self.renames.load(Ordering::Acquire)
-        };
-        let copied = if self.may_cut() {
-            self.rerecord_ddl_to_wal()?
-        } else {
-            // A table left hot, by a seal given up or rows committed since,
-            // is durable by the log alone, which no sync mode has synced yet
-            pm.sync_wal()?;
-            None
-        };
-        #[cfg(feature = "test-failpoints")]
-        crate::storage::failpoints::persistence::catalog_copies_written();
+        copied?;
 
-        // Then a brief fence: block commits just long enough to check that
-        // all hot buffers are still empty. NO disk I/O inside the fence.
-        // If they aren't, we skip WAL truncation this cycle and let the next
-        // cycle's bulk seal drain them.
-        let (checkpoint_lsn, settled_at) = match copied {
-            None => (0, None),
-            Some((boundary, written, counters)) => match self
-                .seal_fence
-                .try_write_for(std::time::Duration::from_secs(15))
-            {
-                // In-flight commits finished (they held the read lock)
-                Some(_fence) if self.may_cut() => (boundary, Some((written, counters))),
-                Some(_fence) => (0, None),
-                None => {
-                    eprintln!("Warning: seal_fence timeout, skipping WAL truncation");
-                    (0, None)
-                }
-            },
+        // Step 3: the log may go up to the boundary once no row committed by
+        // it is only hot. No commit waits for the question. A seal nobody
+        // waited for an interval over, with nothing left hot, cuts too
+        if boundary.is_none() && self.may_cut() {
+            self.take_boundary(&mut boundary)?;
+        }
+        let checkpoint_lsn = match boundary.as_ref() {
+            Some(taken) if self.covered(taken) => {
+                self.record_raised_counters(pm, &taken.copied)?;
+                // What covers an older row may be a commit not yet synced
+                pm.sync_seen_commits()?;
+                taken.lsn
+            }
+            _ => {
+                // A table left hot, by a seal given up or rows committed since,
+                // is durable by the log alone, which no sync mode has synced yet
+                pm.sync_wal()?;
+                0
+            }
         };
 
         #[cfg(feature = "test-failpoints")]
@@ -145,7 +147,7 @@ impl MVCCEngine {
         }
 
         // Step 4: Persist manifests (includes tombstones + checkpoint_lsn).
-        // checkpoint_lsn is > 0 only when all hot buffers are empty (fully sealed).
+        // checkpoint_lsn is > 0 only when this cycle cuts.
         // Track success: WAL truncation is only safe if ALL manifests are durable.
         let mut manifest_error = None;
         {
@@ -197,22 +199,17 @@ impl MVCCEngine {
         // WAL truncation only depends on seal + manifest persist, not compaction.
         // Running compaction first (30+ seconds) delays truncation and extends
         // the checkpoint window unnecessarily.
-        // checkpoint_lsn > 0 already guarantees all_hot_empty was true inside
-        // the fence. Don't re-check the outer all_hot_empty (stale, checked
-        // before fence when continuous inserts make it always false).
-        if checkpoint_lsn > 0 && manifest_error.is_none() {
+        if checkpoint_lsn > 0
+            && manifest_error.is_none()
+            && let Some(taken) = boundary.take()
+        {
             match pm.truncate_wal(checkpoint_lsn) {
                 // The log holds no rename counted before the boundary now; the
                 // count is compared under the lock a rename counts under
                 Ok(()) => {
-                    *self.settled.lock() = settled_at.map(|(lsn, counters)| Settled {
-                        lsn,
-                        counters: (counters.iter())
-                            .map(|(store, counter)| (Arc::downgrade(store), *counter))
-                            .collect(),
-                    });
+                    *self.settled.lock() = Some(taken.copied);
                     let mut renamed = self.renamed_since_cut.lock();
-                    if self.renames.load(Ordering::Acquire) == renames_before {
+                    if self.renames.load(Ordering::Acquire) == taken.renames {
                         renamed.clear();
                     }
                 }
@@ -345,18 +342,97 @@ impl MVCCEngine {
     }
 
     /// Whether the log up to now may go once the manifests are written:
-    /// every committed row is in a volume, no table misses a listed volume
-    /// (a DELETE of a row only it holds is recorded nowhere else), no
-    /// column type change is left without its manifest, and no volume load
-    /// has rows in the log ahead of its commit marker
+    /// every committed row is in a volume, and nothing else holds a cut back
     fn may_cut(&self) -> bool {
         let sealed = {
             let stores = self.version_stores.read();
             stores
                 .values()
-                .all(|store| store.committed_row_count() == 0 && !store.is_cold_restricted())
+                .all(|store| store.committed_row_count() == 0)
         };
-        sealed && !self.has_incomplete_change() && self.volume_loads.load(Ordering::Acquire) == 0
+        sealed && self.cut_allowed()
+    }
+
+    /// Whether nothing but hot rows can hold a cut back: no table misses a
+    /// listed volume (a DELETE of a row only it holds is recorded nowhere
+    /// else), no column type change is left without its manifest, and no
+    /// volume load has rows in the log ahead of its commit marker
+    fn cut_allowed(&self) -> bool {
+        let whole = {
+            let stores = self.version_stores.read();
+            stores.values().all(|store| !store.is_cold_restricted())
+        };
+        whole && !self.has_incomplete_change() && self.volume_loads.load(Ordering::Acquire) == 0
+    }
+
+    /// Puts a new boundary in `kept`, which keeps its own when none can be
+    /// taken now
+    fn take_boundary(&self, kept: &mut Option<Boundary>) -> Result<()> {
+        if self.cut_allowed()
+            && let Some(taken) = self.rerecord_ddl_to_wal()?
+        {
+            *kept = Some(taken);
+            #[cfg(feature = "test-failpoints")]
+            crate::storage::failpoints::persistence::catalog_copies_written();
+        }
+        Ok(())
+    }
+
+    /// Whether every row committed by `boundary` is in a volume, or was
+    /// replaced or deleted by a later commit that finished. Asked with no
+    /// lock held: a commit later than the boundary has its records behind it
+    fn covered(&self, boundary: &Boundary) -> bool {
+        let complete = self.registry.safe_snapshot_cutoff();
+        if complete < boundary.committed || !self.cut_allowed() {
+            return false;
+        }
+        // A table created since holds no row from before the boundary
+        !(boundary.copied.counters.iter())
+            .filter_map(|(store, _)| store.upgrade())
+            .any(|store| {
+                store.holds_row_from(boundary.committed, complete)
+                    && self.listed_schema(&store).is_some()
+            })
+    }
+
+    /// The schema of `store`, with its table's name now; None once the table
+    /// was dropped
+    fn listed_schema(&self, store: &Arc<VersionStore>) -> Option<CompactArc<Schema>> {
+        // A rename changes the name in both under this lock
+        let stores = self.version_stores.read();
+        let schema = store.schema();
+        (stores.get(&schema.table_name_lower))
+            .is_some_and(|listed| Arc::ptr_eq(listed, store))
+            .then_some(schema)
+    }
+
+    /// Records, in one synced unit, the id counter of each table that passed
+    /// the one its copy carries: the row that raised it may be deleted, and
+    /// its record before the boundary goes. Replay only raises a counter by it
+    fn record_raised_counters(&self, pm: &PersistenceManager, copied: &Settled) -> Result<()> {
+        // A statement that lowers a counter does so under the guard too
+        let _ddl = self.ddl_guard();
+        let records: Vec<_> = (copied.counters.iter())
+            .filter_map(|(store, copy)| {
+                let store = store.upgrade()?;
+                let counter = store.get_auto_increment_counter();
+                if counter <= *copy {
+                    return None;
+                }
+                let schema = self.listed_schema(&store)?;
+                let name = &schema.table_name_lower;
+                let data = match counter.checked_add(1) {
+                    Some(next) => id_counter_record(ALTER_AUTO_INCREMENT, name, next),
+                    // No next id: the counter itself
+                    None => id_counter_record(ALTER_AUTO_INCREMENT_SET, name, counter),
+                };
+                Some((name.clone(), WALOperationType::AlterTable, data))
+            })
+            .collect();
+        if !records.is_empty() {
+            pm.record_catalog_copies(records)?;
+        }
+        Ok(())
     }
 
     /// Whether a table holds a column type change durable in the log whose
@@ -514,17 +590,17 @@ impl MVCCEngine {
     /// Order matters: CreateTable must come before CreateIndex for the same table,
     /// because index replay needs the version store to exist.
     ///
-    /// Returns the LSN just before the copies, from which a recovery replays
-    /// them ahead of every later record, the LSN once they are written, and
-    /// the id counters they carry. None, with nothing written, while an open
-    /// transaction has created a table: a copy of it would commit it. None
-    /// too when an id counter moved while the copies were written.
-    pub(super) fn rerecord_ddl_to_wal(&self) -> Result<Option<(u64, u64, CopiedCounters)>> {
+    /// Returns the boundary before the copies. None, with nothing written,
+    /// while an open transaction has created a table: a copy of it would
+    /// commit it.
+    pub(super) fn rerecord_ddl_to_wal(&self) -> Result<Option<Boundary>> {
         // One DDL statement at a time between the read of the catalog and
         // the records written from it: a statement landing in between
         // would replay before the records that carry the state it changed
-        let ddl = self.ddl_guard();
-        let mut counters: Vec<(Arc<VersionStore>, i64)> = Vec::new();
+        let _ddl = self.ddl_guard();
+        // A rename holds the guard through its record
+        let renames = self.renames.load(Ordering::Acquire);
+        let mut counters = Vec::new();
         // Collect CreateTable entries and table names in a single schemas lock
         let (table_entries, table_names_for_indexes): (Vec<(String, Vec<u8>)>, Vec<String>) = {
             let schemas = self.schemas.read();
@@ -543,7 +619,7 @@ impl MVCCEngine {
                     let table_id = mgrs.get(name).and_then(|mgr| mgr.table_id());
                     let counter = stores.get(name).map(|store| {
                         let counter = store.get_auto_increment_counter();
-                        counters.push((Arc::clone(store), counter));
+                        counters.push((Arc::downgrade(store), counter));
                         counter
                     });
                     write_catalog_trailer(&mut data, table_id, counter);
@@ -627,8 +703,17 @@ impl MVCCEngine {
         pm.start_file_for_checkpoint()?;
         let before = pm.checkpoint_cut()?;
         let lsns = pm.record_catalog_copies(copies)?;
-        let boundary = lsns.first().map_or(before, |&lsn| lsn.saturating_sub(1));
-        let written = pm.current_lsn();
+        let boundary = Boundary {
+            lsn: lsns.first().map_or(before, |&lsn| lsn.saturating_sub(1)),
+            copied: Settled {
+                lsn: pm.current_lsn(),
+                counters,
+            },
+            renames,
+            // Read after the copies are written: a commit takes its sequence
+            // before its first record
+            committed: self.registry.current_commit_sequence(),
+        };
 
         // An index that reached here without an identity (a record or a
         // restore from before identities) takes its copy's LSN, the copy
@@ -640,12 +725,6 @@ impl MVCCEngine {
                 store.set_index_identity(index_name, lsn);
             }
         }
-        // An id taken after its counter was read may belong to a write
-        // recorded before the copies, whose counter is then below it
-        let moved = counters
-            .iter()
-            .any(|(store, counter)| store.get_auto_increment_counter() != *counter);
-        drop(ddl);
-        Ok((!moved).then_some((boundary, written, counters)))
+        Ok(Some(boundary))
     }
 }

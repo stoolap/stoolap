@@ -457,7 +457,8 @@ fn a_seal_begun_inside_a_transaction_column_change_takes_the_new_schema() {
             fp::after_maintenance_schema_taken(move || {
                 let _ = seen.send("took the schema");
             });
-            sealer.execute("PRAGMA CHECKPOINT", ())
+            // It copies no catalog first, which would wait for the guard
+            sealer.engine().requested_checkpoint_for_test()
         });
         let what = saw
             .recv_timeout(Duration::from_secs(5))

@@ -19,7 +19,7 @@ use crate::common::{new_i64_map, I64Map};
 use crate::core::{RowVec, Value, NULL_VALUE};
 use crate::storage::Index;
 
-use super::{unpack_arena_idx, RowVersion, VersionChainEntry, VersionStore};
+use super::{unpack_arena_idx, RowVersion, VersionChainEntry, VersionStore, UNSTAMPED};
 
 /// Opaque snapshot of the version store at extraction time, the root the
 /// copied heads were read from. Used by `classify_sealed_rows`.
@@ -144,6 +144,35 @@ impl VersionStore {
             }
         }
         (rows, ExtractionSnapshot { inner: root })
+    }
+
+    /// Whether a live row committed at or before `committed` is hot, read from
+    /// one captured root without a lock. Every commit at or below `complete`
+    /// had finished before the call; the registry is asked about one above it.
+    /// A version of a commit not finished keeps the one it replaced behind it,
+    /// so the row is judged by the first finished version
+    pub(crate) fn holds_row_from(&self, committed: i64, complete: i64) -> bool {
+        let finished = |version: &RowVersion| {
+            version.create_time <= complete
+                || (self.visibility_checker.as_ref())
+                    .is_some_and(|checker| checker.is_visible(version.txn_id, i64::MAX))
+        };
+        let root = self.snapshot_versions();
+        root.iter().any(|(_, head)| {
+            let mut next = Some(head);
+            while let Some(entry) = next {
+                let version = &entry.version;
+                // An unstamped one tells nothing of its commit
+                if version.create_time == UNSTAMPED {
+                    return true;
+                }
+                if finished(version) {
+                    return version.create_time <= committed && !version.is_deleted();
+                }
+                next = entry.prev.as_deref();
+            }
+            false
+        })
     }
 
     /// Sorts the rows a seal extracted into moved, dead and deferred without
