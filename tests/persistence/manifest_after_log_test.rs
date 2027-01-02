@@ -400,6 +400,21 @@ fn a_checkpoint_tells_of_a_log_sync_its_compaction_failed() {
 }
 
 #[test]
+fn a_compaction_with_nothing_to_merge_tells_of_a_failed_log_sync() {
+    let sealed = Sealed::new("full");
+    let engine = sealed.db.engine();
+    engine.compact_for_test().unwrap();
+    let before = volume_files(&sealed.at("live"));
+    fp::fail_wal_syncs_under(Some(&sealed.at("live")));
+    let refused = sealed.db.execute("UPDATE t SET n = 0 WHERE id = 7", ());
+    assert!(refused.is_err(), "the log takes no more writes");
+    fp::fail_wal_syncs_under(None);
+    assert!(engine.compact_for_test().is_err());
+    let after = volume_files(&sealed.at("live"));
+    assert_eq!(after, before, "there was nothing to merge");
+}
+
+#[test]
 fn a_commit_goes_on_while_a_manifest_waits_for_the_log() {
     let sealed = Sealed::new("normal");
     let (first, second) = (sealed.db.clone(), sealed.db.clone());

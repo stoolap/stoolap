@@ -29,7 +29,13 @@ impl MVCCEngine {
     /// callers. Clears the flag on exit (including panics via drop guard).
     fn run_compaction_guarded(&self) -> Result<()> {
         let _guard = AtomicBoolGuard(&self.compaction_running);
-        self.compact_volumes()
+        self.compact_volumes()?;
+        // A log sync that failed before a manifest, in this compaction or the
+        // one it waited for, refuses every write
+        if let Some(ref pm) = *self.persistence {
+            pm.check_wal_writable()?;
+        }
+        Ok(())
     }
 
     /// Runs the compaction a checkpoint runs after its seal, without the
@@ -1127,10 +1133,6 @@ impl MVCCEngine {
             }
         }
 
-        // A log sync that failed before a manifest above refuses every write
-        if let Some(ref pm) = *self.persistence {
-            pm.check_wal_writable()?;
-        }
         Ok(())
     }
 }
