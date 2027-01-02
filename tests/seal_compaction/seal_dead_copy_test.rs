@@ -180,7 +180,8 @@ fn a_seal_never_moves_the_version_behind_a_head_that_commits_during_it() {
             resume_tx.send(()).unwrap();
             writer.join().unwrap();
         });
-        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        // PRAGMA CHECKPOINT would first wait for the commit to end
+        db.engine().background_checkpoint_for_test().unwrap();
         let rows: i64 = db.query_one("SELECT COUNT(*) FROM t", ()).unwrap();
         let v: Vec<i64> = db
             .query("SELECT v FROM t WHERE id = 1", ())

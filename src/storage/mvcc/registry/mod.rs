@@ -700,6 +700,22 @@ impl TransactionRegistry {
         Self::completed_through(&txns, self.next_sequence.load(Ordering::Acquire))
     }
 
+    /// Waits at most `timeout`, holding nothing, until every commit at or
+    /// below `seq` is complete
+    pub(crate) fn wait_complete_through(&self, seq: i64, timeout: std::time::Duration) {
+        let deadline = crate::common::time_compat::Instant::now() + timeout;
+        while self.safe_snapshot_cutoff() < seq
+            && crate::common::time_compat::Instant::now() < deadline
+        {
+            // Single-threaded: no other commit can end while this one waits
+            if cfg!(target_arch = "wasm32") {
+                break;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// Every commit at or below the returned sequence is complete. Read under
     /// the lock `start_commit` takes its sequence in, with `current` loaded
     /// under it

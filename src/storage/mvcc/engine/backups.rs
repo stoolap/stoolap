@@ -1671,6 +1671,7 @@ impl MVCCEngine {
         // overwrite restored data if replayed on next open.
         // Truncate with LSN=1 to create a fresh WAL starting from the beginning.
         // The post-restore checkpoint will re-record DDL with correct LSNs.
+        *self.kept_boundary.lock() = None;
         if let Err(e) = pm.truncate_wal(1) {
             eprintln!("Warning: WAL reset during restore: {}", e);
         }

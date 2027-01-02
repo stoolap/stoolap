@@ -74,6 +74,7 @@ impl MVCCEngine {
             segment_managers: Arc::new(RwLock::new(KeyMap::default())),
             force_seal_all: AtomicBool::new(false),
             settled: Mutex::new(None),
+            kept_boundary: Mutex::new(None),
             hot_limits,
             checkpoint_mutex: Mutex::new(()),
             close_serial: Mutex::new(()),
@@ -241,6 +242,7 @@ impl MVCCEngine {
             // Replay WAL entries after the checkpoint/snapshot LSN
             // A log of catalog records only adds nothing the files lack
             let (settled, whole) = self.replay_wal(replay_from_lsn, log)?;
+            *self.kept_boundary.lock() = None;
             if settled && !has_legacy_snapshots {
                 let counters = (self.version_stores.read().values())
                     .map(|store| (Arc::downgrade(store), store.get_auto_increment_counter()))

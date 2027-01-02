@@ -160,7 +160,7 @@ fn close_keeps_an_id_counter_a_truncate_after_the_copies_lowered() {
     db.execute("INSERT INTO a (v) VALUES ('x'), ('y')", ())
         .unwrap();
     let other = db.clone();
-    fp::after_catalog_copies_written(move || {
+    fp::after_checkpoint_managers_taken(move || {
         std::thread::spawn(move || other.execute("TRUNCATE TABLE a", ()).unwrap())
             .join()
             .unwrap();

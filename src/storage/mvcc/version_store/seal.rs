@@ -19,7 +19,9 @@ use crate::common::{new_i64_map, I64Map};
 use crate::core::{RowVec, Value, NULL_VALUE};
 use crate::storage::Index;
 
-use super::{unpack_arena_idx, RowVersion, VersionChainEntry, VersionStore};
+#[cfg(not(test))]
+use super::VisibilityChecker;
+use super::{unpack_arena_idx, CommitOf, RowVersion, VersionChainEntry, VersionStore, UNSTAMPED};
 
 /// Opaque snapshot of the version store at extraction time, the root the
 /// copied heads were read from. Used by `classify_sealed_rows`.
@@ -144,6 +146,44 @@ impl VersionStore {
             }
         }
         (rows, ExtractionSnapshot { inner: root })
+    }
+
+    /// Whether a live row committed at or before `committed` is hot, read from
+    /// one captured root without a lock. Every commit at or below `complete`
+    /// had finished before the call; the registry is asked about one above it.
+    /// A version of a commit not finished keeps the one it replaced behind it,
+    /// so the row is judged by the first finished version. One the registry has
+    /// forgotten may have been rolled back since the capture: the row counts
+    pub(crate) fn holds_row_from(&self, committed: i64, complete: i64) -> bool {
+        let commit_of = |version: &RowVersion| {
+            if version.create_time <= complete {
+                return CommitOf::Committed(version.create_time);
+            }
+            (self.visibility_checker.as_ref()).map_or(CommitOf::Unknown, |checker| {
+                checker.commit_of(version.txn_id)
+            })
+        };
+        let root = self.snapshot_versions();
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::mvcc::cut_root_captured(&self.schema().table_name_lower);
+        root.iter().any(|(_, head)| {
+            let mut next = Some(head);
+            while let Some(entry) = next {
+                let version = &entry.version;
+                // An unstamped one tells nothing of its commit
+                if version.create_time == UNSTAMPED {
+                    return true;
+                }
+                match commit_of(version) {
+                    CommitOf::Committed(_) => {
+                        return version.create_time <= committed && !version.is_deleted();
+                    }
+                    CommitOf::Unknown => return true,
+                    CommitOf::NotCommitted => next = entry.prev.as_deref(),
+                }
+            }
+            false
+        })
     }
 
     /// Sorts the rows a seal extracted into moved, dead and deferred without

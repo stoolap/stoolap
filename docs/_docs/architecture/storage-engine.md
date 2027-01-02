@@ -165,8 +165,8 @@ When persistence is enabled:
 The background thread periodically seals hot rows into cold volumes:
 1. Hot buffer rows are written to immutable columnar `.vol` files, in row id order, or in key order for a table with `CLUSTER BY`
 2. Manifests (volume list, tombstones, checkpoint LSN) are persisted
-3. Compaction merges sub-target, oversized, and tombstoned volumes into target-sized outputs, keeping the table's row order
-4. WAL is truncated when all hot data is sealed
+3. WAL is truncated up to a boundary taken before the seal, once every row committed by then is in a volume; writers go on meanwhile
+4. Compaction merges sub-target, oversized, and tombstoned volumes into target-sized outputs, keeping the table's row order
 
 ### Recovery Process
 

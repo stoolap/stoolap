@@ -1608,12 +1608,7 @@ impl MVCCEngine {
 
     /// Logs a lowering of `table_name`'s id counter to `counter`
     fn record_auto_increment_set(&self, table_name: &str, counter: i64) -> Result<()> {
-        // Serialize: operation_type(1) + table_name_len(2) + table_name + counter(8)
-        let mut data = Vec::with_capacity(11 + table_name.len());
-        data.push(ALTER_AUTO_INCREMENT_SET);
-        data.extend_from_slice(&(table_name.len() as u16).to_le_bytes());
-        data.extend_from_slice(table_name.as_bytes());
-        data.extend_from_slice(&counter.to_le_bytes());
+        let data = id_counter_record(ALTER_AUTO_INCREMENT_SET, table_name, counter);
         self.record_ddl(table_name, WALOperationType::AlterTable, &data)
     }
 
