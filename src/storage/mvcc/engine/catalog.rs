@@ -848,7 +848,12 @@ impl MVCCEngine {
         // WAL FIRST: record the drop before deleting segment files.
         // If crash happens after WAL but before file deletion, WAL replay
         // will re-execute the drop. Orphan files are harmless.
-        self.record_ddl(name, WALOperationType::DropTable, &[])?;
+        // Synced whatever the mode: a DROP that failed is not replayed.
+        if !self.should_skip_wal()
+            && let Some(ref pm) = *self.persistence
+        {
+            pm.record_ddl_operation_synced(name, WALOperationType::DropTable, &[])?;
+        }
 
         // Clear in-memory segment state
         if let Some(mgr) = &mgr {

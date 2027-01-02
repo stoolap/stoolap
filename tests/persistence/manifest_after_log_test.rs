@@ -15,10 +15,10 @@
 //! A manifest reaches disk only after the log is synced through every
 //! commit it names, so a loss of power leaves a row's old or new value
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use stoolap::storage::mvcc::wal_manager::CheckpointMetadata;
@@ -318,6 +318,84 @@ fn a_failed_log_sync_writes_no_manifest_and_cuts_nothing() {
         sealed.copies()();
         fp::fail_wal_syncs_under(None);
         assert_both_copies(&sealed, sync, "failed sync");
+    }
+}
+
+#[test]
+fn a_drop_whose_log_sync_failed_is_not_replayed() {
+    for sync in MODES {
+        for in_transaction in [false, true] {
+            let what = format!("sync={sync}, in a transaction: {in_transaction}");
+            let sealed = Sealed::new(sync);
+            if in_transaction {
+                exec(&sealed.db, "BEGIN");
+            }
+            fp::fail_wal_syncs_under(Some(&sealed.at("live")));
+            let dropped = sealed.db.execute("DROP TABLE t", ());
+            assert!(dropped.is_err(), "{what}: the caller learns of it");
+            sealed.copies()();
+            fp::fail_wal_syncs_under(None);
+            for image in ["power", "killed"] {
+                let found = rows(&open(&sealed.at(image), "normal"));
+                let kept: BTreeMap<_, _> = (1..=ROWS).map(|id| (id, vec![id])).collect();
+                assert_eq!(found, kept, "{what}, {image}");
+            }
+        }
+    }
+}
+
+/// The volume files of `t` in `image`
+fn volume_files(image: &Path) -> BTreeSet<String> {
+    let dir = table_dir_named(&image.join("volumes"), "t").unwrap();
+    let files = std::fs::read_dir(dir).unwrap();
+    let names = files.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    names.filter(|name| name.ends_with(".vol")).collect()
+}
+
+#[test]
+fn a_checkpoint_tells_of_a_log_sync_its_compaction_failed() {
+    for sync in ["normal", "none"] {
+        for emptied in [false, true] {
+            let what = format!("sync={sync}, every volume emptied: {emptied}");
+            let sealed = Sealed::new(sync);
+            exec(
+                &sealed.db,
+                "INSERT INTO t SELECT value, value FROM generate_series(3001, 3100)",
+            );
+            let writer = sealed.db.clone();
+            fp::after_checkpoint_manifests_persisted(move || {
+                if emptied {
+                    exec(&writer, "DELETE FROM t WHERE id > 0");
+                } else {
+                    write(&writer);
+                }
+            });
+            let (live, under) = (sealed.at("live"), sealed.at("live"));
+            let before = Arc::new(Mutex::new(BTreeSet::new()));
+            let inputs = Arc::clone(&before);
+            fp::after_compaction_dedup(move |_| {
+                *inputs.lock().unwrap() = volume_files(&under);
+                fp::fail_wal_syncs_under(Some(&under));
+            });
+            let failed = sealed.db.execute("PRAGMA CHECKPOINT", ());
+            assert!(failed.is_err(), "{what}: the caller learns of it");
+            let inputs = before.lock().unwrap();
+            assert_eq!(inputs.len(), 2, "{what}: two volumes were merged");
+            assert!(inputs.is_subset(&volume_files(&live)), "{what}: one went");
+            sealed.copies()();
+            fp::fail_wal_syncs_under(None);
+            if !emptied {
+                assert_both_copies(&sealed, sync, &what);
+                continue;
+            }
+            // The DELETE reached the file, not the disk
+            let found = rows(&open(&sealed.at("killed"), "normal"));
+            assert!(found.is_empty(), "{what}: {found:?}");
+            let found = rows(&open(&sealed.at("power"), "normal"));
+            let sealed_rows = (1..=ROWS).chain(3001..=3100);
+            let kept: BTreeMap<_, _> = sealed_rows.map(|id| (id, vec![id])).collect();
+            assert_eq!(found, kept, "{what}");
+        }
     }
 }
 

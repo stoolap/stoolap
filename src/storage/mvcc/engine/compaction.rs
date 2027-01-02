@@ -1127,6 +1127,10 @@ impl MVCCEngine {
             }
         }
 
+        // A log sync that failed before a manifest above refuses every write
+        if let Some(ref pm) = *self.persistence {
+            pm.check_wal_writable()?;
+        }
         Ok(())
     }
 }
