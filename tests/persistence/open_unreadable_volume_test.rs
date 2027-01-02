@@ -238,8 +238,14 @@ fn test_a_damaged_block_fails_the_statements_that_read_it() {
     assert_eq!(rows, ROWS, "the intact table answers whole");
 }
 
+const BLOOM_SECTION_KIND: u32 = if cfg!(target_pointer_width = "32") {
+    12
+} else {
+    9
+};
+
 /// Where column `col`'s bloom words start in a V5 file: the footer names
-/// the section table, whose bloom section entry (kind 9) names the section
+/// the section table, whose bloom section entry names the section
 fn bloom_words_at(bytes: &[u8], col: usize) -> usize {
     let section = bloom_section_at(bytes);
     section + u64_at(bytes, section + 16 + col * 24 + 16)
@@ -278,13 +284,13 @@ fn last_block_byte(bytes: &[u8]) -> usize {
     sections.min().unwrap() - 1
 }
 
-/// Where the bloom section (kind 9) of a V5 file's bytes begins
+/// Where the bloom section of a V5 file's bytes begins
 fn bloom_section_at(bytes: &[u8]) -> usize {
     let table = u64_at(bytes, bytes.len() - 32);
     let count = u32::from_le_bytes(bytes[table..table + 4].try_into().unwrap()) as usize;
     (0..count)
         .map(|i| table + 8 + i * 40)
-        .find(|&entry| bytes[entry..entry + 4] == 9u32.to_le_bytes())
+        .find(|&entry| bytes[entry..entry + 4] == BLOOM_SECTION_KIND.to_le_bytes())
         .map(|entry| u64_at(bytes, entry + 8))
         .unwrap()
 }
@@ -731,5 +737,8 @@ fn test_verify_checks_the_bloom_section_whole() {
     let (status, detail) = verified(&db, "t");
     assert_eq!(status, "damaged");
     let detail = detail.unwrap();
-    assert!(detail.contains("section 9 CRC mismatch"), "{detail}");
+    assert!(
+        detail.contains(&format!("section {BLOOM_SECTION_KIND} CRC mismatch")),
+        "{detail}"
+    );
 }

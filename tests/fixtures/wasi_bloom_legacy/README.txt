@@ -1,6 +1,6 @@
 This V5 database was created by the wasm32-wasip1 C API built from
-d510d070e68a689097dd884080f553b2753c3dfa, before Bloom positions were made
-independent of pointer width. Built with:
+v0.5.2 (5582367b86c24f30475b0ac6273db54f816896a3), before Bloom positions
+were made independent of pointer width. Built with:
 
     cargo build --locked --target wasm32-wasip1 --no-default-features --features ffi --lib
 

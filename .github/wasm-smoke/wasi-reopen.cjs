@@ -70,6 +70,27 @@ function sideFiles(dir) {
     .filter((name) => name.endsWith(".sidx"));
 }
 
+function assertBloomSection(writer, expectedKind) {
+  const dir = path.join(hostDir, writer);
+  const volumes = fs.readdirSync(dir, { recursive: true }).filter((name) => name.endsWith(".vol"));
+  assert(volumes.length > 0, `${writer} writer did not seal a volume`);
+  for (const volume of volumes) {
+    const bytes = fs.readFileSync(path.join(dir, volume));
+    assert.equal(bytes.toString("ascii", bytes.length - 4), "STV5", volume);
+    // The V5 footer names the section table: count, entry size, then entries.
+    const table = Number(bytes.readBigUInt64LE(bytes.length - 32));
+    const count = bytes.readUInt32LE(table);
+    const size = bytes.readUInt32LE(table + 4);
+    const blooms = [];
+    for (let i = 0; i < count; i++) {
+      const entry = table + 8 + i * size;
+      const kind = bytes.readUInt32LE(entry);
+      if (kind === 9 || kind === 12) blooms.push([kind, bytes.readUInt32LE(entry + 4)]);
+    }
+    assert.deepEqual(blooms, [[expectedKind, 0]], `${writer}: expected only optional Bloom section ${expectedKind}`);
+  }
+}
+
 const out = api.__wbindgen_malloc(8, 8);
 
 function open(name = "db") {
@@ -161,6 +182,7 @@ try {
          FROM generate_series(0, 99);
      PRAGMA CHECKPOINT;`);
   assert(sideFiles(nativeDir).length > 0, "the native CLI did not seal the indexed table");
+  assertBloomSection("native", 9);
 
   db = open("native");
   const stats = "PRAGMA INDEX_READ_STATS";
@@ -185,8 +207,7 @@ try {
   exec(db, "INSERT INTO t SELECT value + 1, 1 FROM generate_series(1, 9)");
   exec(db, "PRAGMA CHECKPOINT");
   close(db);
-  assert(fs.readdirSync(path.join(hostDir, "wasi"), { recursive: true })
-    .some((name) => name.endsWith(".vol")), "WASI writer did not seal a volume");
+  assertBloomSection("wasi", 12);
   assert.deepEqual(nativeQuery("wasi", scan), [[1]], "native read of a WASI volume");
 } finally {
   fs.rmSync(hostDir, { recursive: true, force: true });
