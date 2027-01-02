@@ -292,7 +292,7 @@ fn registered(dir: &Path, layout: &[(i64, i64, i64, bool)]) {
             )
             .unwrap();
     }
-    manager.persist().unwrap();
+    manager.persist(None).unwrap();
 }
 
 #[test]

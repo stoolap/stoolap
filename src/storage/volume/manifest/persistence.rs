@@ -16,6 +16,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use super::*;
+use crate::storage::mvcc::PersistenceManager;
 
 // Manifest file magic: "STMF" (SToolap ManiFest)
 const MANIFEST_MAGIC: [u8; 4] = *b"STMF";
@@ -545,7 +546,8 @@ impl SegmentManager {
         };
         std::fs::create_dir_all(volume_dir).map_err(|e| fail("create", volume_dir, e))?;
         std::fs::create_dir(&table_dir).map_err(|e| fail("create", &table_dir, e))?;
-        self.persist_manifest_only()?;
+        // A table made now has nothing a commit could have changed
+        self.persist_manifest_only(None)?;
         sync_dir(volume_dir).map_err(|e| fail("sync", volume_dir, e))?;
         if let Some(root) = volume_dir.parent() {
             sync_dir(root).map_err(|e| fail("sync", root, e))?;
@@ -645,11 +647,11 @@ impl SegmentManager {
     /// Gives a table created before ids the id `id`, written into its
     /// manifest where it lies. The directory moves by `move_to_id_directory`,
     /// once the log restates the table with the id
-    pub fn take_id(&self, id: TableId) -> Result<()> {
+    pub fn take_id(&self, id: TableId, log: &PersistenceManager) -> Result<()> {
         self.loaded_under_name();
         self.manifest.write().table_id = Some(id);
         let _ = self.table_id.set(id);
-        self.persist_manifest_only()?;
+        self.persist_manifest_only(Some(log))?;
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::storage::failpoints::volume::adoption_manifest_written();
         Ok(())
@@ -684,13 +686,17 @@ impl SegmentManager {
         Ok(())
     }
 
-    /// Persist the manifest to disk (includes tombstones).
-    pub fn persist(&self) -> Result<()> {
-        self.persist_manifest_only()
+    /// Persist the manifest to disk (includes tombstones). `log` as in
+    /// `persist_manifest_only`
+    pub fn persist(&self, log: Option<&PersistenceManager>) -> Result<()> {
+        self.persist_manifest_only(log)
     }
 
-    /// Persist only the manifest.
-    pub fn persist_manifest_only(&self) -> Result<()> {
+    /// Persist only the manifest. `log` is synced between the capture and the
+    /// write: a manifest that hides or drops a row by a commit the log then
+    /// lost would leave neither the row's old value nor its new one. `None` is
+    /// only for a manager with no log, or a new table no commit has touched
+    pub fn persist_manifest_only(&self, log: Option<&PersistenceManager>) -> Result<()> {
         let Some(ref vol_dir) = self.volume_dir else {
             return Ok(());
         };
@@ -730,6 +736,9 @@ impl SegmentManager {
         drop(loaded);
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::storage::failpoints::volume::manifest_captured();
+        if let Some(log) = log {
+            log.sync_seen_commits()?;
+        }
         #[cfg(feature = "test-failpoints")]
         if crate::storage::failpoints::volume::manifest_write_fails() {
             return Err(crate::core::Error::internal(

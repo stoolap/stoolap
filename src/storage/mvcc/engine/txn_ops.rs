@@ -516,18 +516,19 @@ impl EngineOperations {
             self.let_go_of_store_over(txn_id, &store);
         }
 
-        // Record DDL to WAL so the drop survives crash recovery
+        // Record DDL to WAL so the drop survives crash recovery; synced
+        // whatever the mode, so a DROP that failed is not replayed
         if !self.should_skip_wal()
             && let Some(ref pm) = *self.persistence()
             && pm.is_enabled()
         {
-            pm.record_ddl_operation(name, WALOperationType::DropTable, &[])?;
+            pm.record_ddl_operation_synced(name, WALOperationType::DropTable, &[])?;
         }
 
         // Clear in-memory segment state (prevents phantom rows on re-create)
         if let Some(mgr) = &mgr {
             mgr.clear();
-            mgr.persist()?;
+            mgr.persist(self.persistence().as_ref())?;
         }
         // A read still running may have made an empty one under the name
         self.segment_managers.write().remove(&table_name_lower);
